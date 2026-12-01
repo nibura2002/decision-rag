@@ -354,6 +354,53 @@ def eval_retrieval(
     typer.echo(f"\nJev requests per question: {jev:.1f}; per-case results: {out}")
 
 
+@app.command("bench-retrieval")
+def bench_retrieval(
+    path: Path = typer.Argument(Path("data/eval/heldout_retrieval_set.jsonl")),
+    limit: int = typer.Option(0, help="Only the first N questions (0 = all)"),
+    index_build: bool = typer.Option(False, help="Also re-embed the corpus to time the index"),
+    out: Path = typer.Option(Path("data/eval/bench_retrieval.json")),
+) -> None:
+    """Live single-query latency and cost: DecisionRAG vs hybrid / vector / BM25."""
+    from decision_rag.evals import benchmark
+    from decision_rag.factory import build_baselines
+    from decision_rag.ingest.parse import load_corpus
+
+    settings = get_settings()
+    questions = [c["question"] for c in _read_jsonl(path)]
+    questions = questions[:limit] if limit else questions
+
+    async def _run():
+        client = build_client(settings)
+        baselines = await build_baselines(settings)
+        try:
+            navigator = build_navigator(settings, client)
+            report = {"per_query": await benchmark.run(questions, navigator, baselines)}
+            if index_build:
+                report["index_build"] = await benchmark.index_build(
+                    load_corpus(settings.corpus_path), baselines
+                )
+            return report
+        finally:
+            await client.aclose()
+            await baselines.embedder.aclose()
+
+    report = asyncio.run(_run())
+    out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    typer.echo(
+        f"{'':<14}{'p50 s':>8}{'p90 s':>8}{'mean s':>8}{'calls':>7}{'$/query':>11}{'$/1k':>9}"
+    )
+    for name, r in report["per_query"].items():
+        typer.echo(
+            f"{name:<14}{r['p50_s']:>8.3f}{r['p90_s']:>8.3f}{r['mean_s']:>8.3f}"
+            f"{r['api_calls_per_query']:>7}{r['usd_per_query']:>11.6f}"
+            f"{r['usd_per_1000_queries']:>9.3f}"
+        )
+    if "index_build" in report:
+        typer.echo(f"index build: {json.dumps(report['index_build'], ensure_ascii=False)}")
+    typer.echo(f"-> {out}")
+
+
 @app.command("build-generation-set")
 def build_generation_set(
     retrieval_set: Path = typer.Argument(Path("data/eval/retrieval_set.jsonl")),

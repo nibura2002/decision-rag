@@ -38,6 +38,8 @@ class OpenAIEmbedder:
         self._client = openai.AsyncOpenAI(api_key=api_key, max_retries=4)
         self.model = model
         self.cache_dir = cache_dir
+        self.read_cache = True  # False: always call the API (latency benchmarks)
+        self.tokens_used = 0  # billed tokens across live calls
 
     async def aclose(self) -> None:
         await self._client.close()
@@ -46,15 +48,28 @@ class OpenAIEmbedder:
         """Embeddings for `texts`, L2-normalised, from the cache where possible."""
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         keys = [hashlib.sha256(f"{self.model}\n{t}".encode()).hexdigest()[:24] for t in texts]
-        missing = [i for i, k in enumerate(keys) if not (self.cache_dir / f"{k}.npy").exists()]
+        missing = [
+            i
+            for i, k in enumerate(keys)
+            if not self.read_cache or not (self.cache_dir / f"{k}.npy").exists()
+        ]
+        fresh: dict[int, np.ndarray] = {}
         for start in range(0, len(missing), EMBED_BATCH):
             batch = missing[start : start + EMBED_BATCH]
             response = await self._client.embeddings.create(
                 model=self.model, input=[texts[i] for i in batch]
             )
+            self.tokens_used += response.usage.total_tokens
             for i, item in zip(batch, response.data, strict=True):
-                np.save(self.cache_dir / f"{keys[i]}.npy", np.asarray(item.embedding, np.float32))
-        vectors = np.stack([np.load(self.cache_dir / f"{k}.npy") for k in keys])
+                fresh[i] = np.asarray(item.embedding, np.float32)
+                if not (self.cache_dir / f"{keys[i]}.npy").exists():
+                    np.save(self.cache_dir / f"{keys[i]}.npy", fresh[i])
+        vectors = np.stack(
+            [
+                fresh[i] if i in fresh else np.load(self.cache_dir / f"{k}.npy")
+                for i, k in enumerate(keys)
+            ]
+        )
         return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
 
 

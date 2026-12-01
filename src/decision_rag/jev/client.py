@@ -95,6 +95,9 @@ class JevClient:
         self.model = model
         self.mode = mode
         self.cache_dir = cache_dir
+        # False forces a live call even when a recorded answer exists (latency benchmarks);
+        # the first recorded answer is kept, so later replays stay reproducible.
+        self.read_cache = True
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._client: AsyncTypeSafeClient | None = None
         if mode == "live":
@@ -117,7 +120,7 @@ class JevClient:
     ) -> JevAnswers:
         key = request_key(self.model, state, questions)
         path = self._cache_path(key)
-        if path.exists():
+        if path.exists() and (self.read_cache or self._client is None):
             record = json.loads(path.read_text(encoding="utf-8"))
             log.debug("jev cache hit %s (%s)", key, purpose)
             return _answers_from_record(key, record)
@@ -147,7 +150,8 @@ class JevClient:
             "answers": answers,
             "input_tokens": (response.usage.input_tokens or 0) if response.usage else 0,
         }
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
         log.info("jev %s (%s) model=%s", key, purpose, response.model)
         return _answers_from_record(key, record)

@@ -8,7 +8,8 @@
 > (single / multiple / no gold) and generation evals with pooled LLM judging and a held-out set.
 > On 81 held-out questions DecisionRAG reaches Hit@1 0.96 (single gold) and 0.95 (multiple gold),
 > vs 0.65 / 0.68 for vector search (OpenAI text-embedding-3-large), 0.65 / 0.54 for hybrid
-> (BM25 + vector, RRF) and 0.50 / 0.49 for BM25. Requires paid TypeSafe and Anthropic API keys
+> (BM25 + vector, RRF) and 0.50 / 0.49 for BM25, at 0.81 s and $0.0045 per query (median)
+> vs 0.14 s and $0.000013 for vector search. Requires paid TypeSafe and Anthropic API keys
 > (OpenAI only for the vector baselines). Not legal advice.
 
 論文 [Retriever-Free Retrieval: Navigating Documents with Decision Models](https://arxiv.org/abs/2610.35868)
@@ -98,12 +99,28 @@ question
 
 （[ ] は Wilson 法による95%信頼区間）
 
-**費用**
+### 検索の時間と費用
 
-| 方式 | 1問あたりの費用 |
-|---|---|
-| DecisionRAG | Jev へのリクエスト約9回、約 $0.0045 |
-| ベクトル検索・ハイブリッド検索 | 質問の埋め込み1回のみ。文書全体の埋め込みは初回に1度だけで、$0.1未満 |
+評価用セットの81問を1問ずつ順番に実行し、すべての API をキャッシュを使わずに呼んで計測しました（Apple M3 Pro、日本からの接続）。
+
+| 方式 | 中央値 | 90パーセンタイル | API 呼び出し | 1問あたりの費用 | 1,000問あたり |
+|---|---|---|---|---|---|
+| DecisionRAG | 0.81秒 | 0.87秒 | Jev 約9回 | $0.0045 | $4.45 |
+| ハイブリッド検索 | 0.17秒 | 0.20秒 | 埋め込み1回 | $0.000013 | $0.013 |
+| ベクトル検索 | 0.14秒 | 0.16秒 | 埋め込み1回 | $0.000013 | $0.013 |
+| BM25 | 0.03秒 | 0.03秒 | なし | $0 | $0 |
+
+**事前準備（文書全体に1回）**
+
+| 方式 | 時間 | 費用 |
+|---|---|---|
+| DecisionRAG | 木の構築は `ingest` の中で行い、API は使いません | $0 |
+| ベクトル検索・ハイブリッド検索 | 2,408パッセージ（約86万トークン）の埋め込みに20.8秒 | $0.11 |
+| BM25 | 0.13秒 | $0 |
+
+- 単価は、Jev（jev-1.14.0）が入力100万トークンあたり $0.042（出力は無料）、`text-embedding-3-large` が100万トークンあたり $0.13 です。API が返したトークン数から計算しています。
+- DecisionRAG の時間の大半は、木の階層を順に辿る Jev リクエストの往復です。同じ階層の候補が50件を超える場合は並列に送るため、文書が増えても時間は主に階層の深さで決まります。
+- 回答生成まで含めると、全体の時間は生成側（Claude、中央値8.6秒）が大半を占めます。
 
 ### 生成（開発用セットから60問：正解あり45、正解なし15。検索は DecisionRAG）
 
@@ -148,9 +165,10 @@ question
   - 正解文書が渡された場合、回答はその文書を引用しています（44/44）。
   - 根拠がない場合は推測せずに「答えられない」と返します。
   - 残る課題は、引用形式の揺れ（`【同 [6]】` のような書き方）と、まれな一般知識の補足です。
-- **費用と速度は検索器より重い**
-  - DecisionRAG は1問あたり約9回の Jev リクエスト（約 $0.0045、数秒）が必要です。
-  - ベクトル検索は、質問の埋め込み1回とベクトル演算だけで済みます。
+- **費用と速度は検索器より重いが、実用範囲**
+  - DecisionRAG は1問あたり約9回の Jev リクエストで、中央値0.81秒、$0.0045です。ベクトル検索（0.14秒、$0.000013）と比べると、時間は約6倍、費用は約340倍です。
+  - ただし1,000問で約$4.5で、回答生成の費用（1件 $0.025）の5分の1以下です。時間も、回答生成（中央値8.6秒）に比べれば小さく収まります。
+  - 精度の差（1位の正解率 0.96 対 0.65）とのトレードオフになります。
 
 ### 評価の限界
 
@@ -211,6 +229,10 @@ uv run decision-rag ask "お客さんの名簿を、知り合いの会社に勝�
 
 ```bash
 uv run decision-rag eval-retrieval data/eval/heldout_retrieval_set.jsonl
+```
+
+```bash
+uv run decision-rag bench-retrieval --index-build
 ```
 
 ```bash

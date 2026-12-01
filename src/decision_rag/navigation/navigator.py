@@ -58,6 +58,7 @@ class NavigationResult(BaseModel):
     answerable: float | None  # companion Noul over the shortlist
     trace: dict[str, list[ScoredNode]] = Field(default_factory=dict)  # per level, all scored
     jev_requests: list[str] = Field(default_factory=list)
+    jev_input_tokens: int = 0  # billed input tokens across all requests (output is free)
     model: str | None = None
 
     @property
@@ -81,13 +82,14 @@ class DecisionNavigator:
     async def navigate(self, question: str) -> NavigationResult:
         question = question.strip()
         requests: list[str] = []
+        tokens: list[int] = []
         trace: dict[str, list[ScoredNode]] = {}
         model: str | None = None
 
         # Level 1: groups
         groups = {g.id: (g.title, g.description) for g in self.tree.groups}
         group_scores, model = await self._score_level(
-            question, groups, group_question, "groups", requests
+            question, groups, group_question, "groups", requests, tokens
         )
         trace["groups"] = group_scores
         kept_groups = {s.id for s in group_scores[: self.budget["groups_kept"]]}
@@ -100,7 +102,7 @@ class DecisionNavigator:
             for a in g.article_ids
         }
         article_scores, _ = await self._score_level(
-            question, articles, article_question, "articles", requests
+            question, articles, article_question, "articles", requests, tokens
         )
         trace["articles"] = article_scores
         kept_articles = [s.id for s in article_scores[: self.budget["articles_kept"]]]
@@ -112,7 +114,7 @@ class DecisionNavigator:
             for pid in self.tree.articles[a].paragraph_ids
         }
         passage_scores, _ = await self._score_level(
-            question, passages, passage_question, "passages", requests
+            question, passages, passage_question, "passages", requests, tokens
         )
         trace["passages"] = passage_scores
         ranked = [
@@ -129,6 +131,7 @@ class DecisionNavigator:
                 state, rerank_questions([p.label for p in shortlist]), purpose="nav:rerank"
             )
             requests.append(answers.key)
+            tokens.append(answers.input_tokens)
             choice = answers.choices["best_passage"]
             for p in shortlist:
                 p.choice = choice.probabilities.get(p.label, 0.0)
@@ -142,6 +145,7 @@ class DecisionNavigator:
             answerable=answerable,
             trace=trace,
             jev_requests=requests,
+            jev_input_tokens=sum(tokens),
             model=model,
         )
 
@@ -152,6 +156,7 @@ class DecisionNavigator:
         make_question: Callable[[str], Noul],
         level: str,
         requests: list[str],
+        tokens: list[int],
     ) -> tuple[list[ScoredNode], str | None]:
         """One Noul per candidate over a shared context; large pools split in parallel."""
         if not candidates:
@@ -172,6 +177,7 @@ class DecisionNavigator:
         scored: list[ScoredNode] = []
         for answers in results:
             requests.append(answers.key)
+            tokens.append(answers.input_tokens)
             scored.extend(
                 ScoredNode(id=c, label=candidates[c][0], score=p) for c, p in answers.nouls.items()
             )

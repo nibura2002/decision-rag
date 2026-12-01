@@ -190,3 +190,13 @@ async def test_extend_judgements_relabels_from_new_judgments() -> None:
     assert updated["category"] == "multi"
     assert updated["judged"] == ["appi:0:1", "appi:1:1", "appi:2:1", "appi:3:1"]
     assert stats["category_changes"] == {"single->multi": 1}
+
+
+def test_benchmark_summary() -> None:
+    from decision_rag.evals.benchmark import Samples
+
+    s = Samples(seconds=[1.0, 2.0, 3.0, 4.0], usd=[0.001] * 4, calls=[9, 9, 10, 10])
+    summary = s.summary()
+    assert summary["p50_s"] == 2.5 and summary["p90_s"] == 4.0
+    assert summary["usd_per_1000_queries"] == 1.0
+    assert summary["api_calls_per_query"] == 9.5
