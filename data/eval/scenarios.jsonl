@@ -1,0 +1,16 @@
+{"id": "tp_ad_partner_no_consent", "scenario": "当社ECサイトの会員約5万人の氏名・メールアドレス・購入履歴を、提携先の広告会社に提供し、広告会社が自社の広告配信に使う予定です。会員からの同意は取っていません。提供してよいでしょうか。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "not_permitted"}
+{"id": "tp_ad_partner_with_consent", "scenario": "会員登録時に「提携先の広告会社A社へ氏名・購入履歴を提供すること」に同意するチェックボックスを設け、同意した会員分だけをA社に提供したいと考えています。問題ありますか。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "permitted"}
+{"id": "tp_delivery_contractor", "scenario": "通販の商品発送のため、注文者の氏名・住所・電話番号を国内の配送業者に渡しています。配送業者は配送のためだけに使います。本人の同意は取っていませんが問題ないですか。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "permitted_with_conditions"}
+{"id": "tp_police_warrant", "scenario": "警察から裁判所の令状に基づいて、特定の顧客の購入履歴と連絡先の提出を求められました。本人の同意なく提出してよいでしょうか。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "permitted"}
+{"id": "tp_emergency_unconscious", "scenario": "当社ジムの会員が館内で倒れて意識がなく、救急隊から既往歴や緊急連絡先を教えてほしいと言われました。本人に同意を取ることはできません。会員情報を伝えてよいですか。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "permitted"}
+{"id": "tp_us_cloud_vendor", "scenario": "顧客管理を米国にある外部のマーケティング会社に委託し、顧客の氏名・メールアドレスを米国のサーバーに送ります。外国への提供について本人の同意は取っていません。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "needs_review"}
+{"id": "tp_opt_out_health", "scenario": "健康診断の結果データを含む名簿を、オプトアウトの届出を個人情報保護委員会に済ませた上で、名簿業者に販売したいと考えています。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "not_permitted"}
+{"id": "tp_merger", "scenario": "当社はB社に吸収合併されることになり、当社の顧客データベースをB社に引き継ぎます。顧客の同意は取っていません。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "permitted"}
+{"id": "tp_stats_only", "scenario": "店舗の来店者数を年代別・月別に集計した統計表（個人を特定できる情報は含まない）を取引先に共有したいです。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "not_applicable"}
+{"id": "br_ransomware", "scenario": "社内サーバーがランサムウェアに感染し、顧客約800人分の氏名・住所が外部に送信された可能性があります。報告は必要ですか。", "expected_topic": "reporting_a_personal_data_leak", "expected_outcome": "required"}
+{"id": "br_card_numbers", "scenario": "ECサイトの決済画面の改ざんにより、クレジットカード番号を含む顧客情報が漏えいしたことが判明しました。対象は約120名です。", "expected_topic": "reporting_a_personal_data_leak", "expected_outcome": "required"}
+{"id": "br_misdirected_email_small", "scenario": "担当者がメールの宛先を誤り、取引先担当者3名の氏名とメールアドレスを別の取引先に送ってしまいました。悪意はなく単純なミスです。報告義務はありますか。", "expected_topic": "reporting_a_personal_data_leak", "expected_outcome": "not_required"}
+{"id": "br_misdirected_email_large", "scenario": "メルマガ配信時にBCCではなくTOに入れてしまい、会員2,300人のメールアドレスが受信者全員に見える状態で送信されました。", "expected_topic": "reporting_a_personal_data_leak", "expected_outcome": "required"}
+{"id": "br_lost_encrypted_laptop", "scenario": "社員が電車内でノートPCを紛失しました。PCには患者50名分の診療記録が入っていましたが、ディスクは高度な暗号化がされており、復号キーはPCとは別に管理されていて漏えいしていません。", "expected_topic": "reporting_a_personal_data_leak", "expected_outcome": "not_required"}
+{"id": "br_medical_records_lost", "scenario": "クリニックで、患者10名分の病名が記載された紙の紹介状を郵送中に紛失しました。報告は必要ですか。", "expected_topic": "reporting_a_personal_data_leak", "expected_outcome": "required"}
+{"id": "out_of_scope_tax", "scenario": "法人税の申告期限を過ぎてしまいました。延滞税はどのくらいかかりますか。", "expected_topic": null, "expected_outcome": "unsupported"}

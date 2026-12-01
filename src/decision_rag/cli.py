@@ -1,0 +1,426 @@
+"""Command line.
+
+DecisionRAG (retriever-free retrieval with Jev):
+  ingest        download the statutes, build the provision corpus and the document tree
+  ask           navigate the tree for one question, then answer with Claude (if configured)
+  build-retrieval-set, eval-retrieval     retrieval set (single/multi/no gold) and DecisionRAG vs BM25
+  build-generation-set, eval-generation   answer-quality set and graded generation runs
+
+Earlier compliance PoC (truth tables over BM25 retrieval):
+  decide, eval-decisions
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections import Counter
+from pathlib import Path
+
+import typer
+
+from decision_rag.config import get_settings
+from decision_rag.factory import (
+    build_bm25,
+    build_client,
+    build_compliance,
+    build_generator,
+    build_navigator,
+)
+from decision_rag.ingest.egov import LAWS, fetch_law
+from decision_rag.ingest.parse import parse_law, write_corpus
+from decision_rag.ingest.ppc import PPC_DOCS, fetch_pdf, parse_ppc
+from decision_rag.models import DecisionResult
+from decision_rag.navigation.evaluate import abstained, mean_scores, score_ranking, wilson
+from decision_rag.navigation.generate import GenerationError
+from decision_rag.navigation.navigator import NavigationResult, top_ids
+from decision_rag.navigation.tree import build_tree
+from decision_rag.questions import NAV_BUDGET
+
+app = typer.Typer(no_args_is_help=True, add_completion=False)
+
+
+@app.callback()
+def main(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.WARNING,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+
+
+# --------------------------------------------------------------------------- ingest
+
+
+@app.command()
+def ingest(force: bool = typer.Option(False, help="Re-download even if cached")) -> None:
+    """Download statutes (e-Gov) and PPC guidelines/Q&A (PDF); build the corpus and the tree."""
+    settings = get_settings()
+    provisions = []
+    for source in LAWS:
+        path = fetch_law(source, settings.raw_dir, force=force)
+        parsed = parse_law(source, json.loads(path.read_text(encoding="utf-8")))
+        typer.echo(f"{source.abbrev}: {len(parsed)} passages")
+        provisions.extend(parsed)
+    tree = build_tree(provisions, settings.raw_dir)
+
+    for doc in PPC_DOCS:
+        parsed, groups, articles = parse_ppc(doc, fetch_pdf(doc, settings.raw_dir, force=force))
+        typer.echo(f"{doc.title}: {len(parsed)} passages, {len(articles)} sections")
+        provisions.extend(parsed)
+        tree.groups.extend(groups)
+        tree.articles.update({a.id: a for a in articles})
+
+    count = write_corpus(provisions, settings.corpus_path)
+    tree.save(settings.tree_path)
+    typer.echo(
+        f"wrote {count} provisions to {settings.corpus_path}; tree: {len(tree.groups)} groups, "
+        f"{len(tree.articles)} articles -> {settings.tree_path}"
+    )
+
+
+# --------------------------------------------------------------------------- DecisionRAG
+
+
+async def _navigate(questions: list[str], tree: Path | None = None) -> list[NavigationResult]:
+    settings = get_settings()
+    client = build_client(settings)
+    try:
+        navigator = build_navigator(settings, client, tree)
+        return list(await asyncio.gather(*(navigator.navigate(q) for q in questions)))
+    finally:
+        await client.aclose()
+
+
+@app.command()
+def ask(
+    question: str,
+    show_trace: bool = typer.Option(False, "--trace", help="Show every level's scores"),
+) -> None:
+    """Answer a question: navigate the statute tree with Jev, then generate with Claude."""
+    settings = get_settings()
+    [result] = asyncio.run(_navigate([question]))
+    k = NAV_BUDGET["answer_passages"]
+
+    answerable = "-" if result.answerable is None else f"{result.answerable:.2f}"
+    typer.secho(f"\n検索結果（上位{k}件） answerable={answerable}", bold=True)
+    for p in result.passages[:k]:
+        choice = f" choice={p.choice:.2f}" if p.choice is not None else ""
+        typer.echo(f"  binary={p.binary:.2f}{choice}  {p.label} {p.caption}")
+    if show_trace:
+        for level, nodes in result.trace.items():
+            typer.echo(f"\n[{level}] scored {len(nodes)}")
+            for n in nodes[:12]:
+                typer.echo(f"  {n.score:.2f}  {n.label}")
+    typer.echo(f"\nJev requests: {len(result.jev_requests)}")
+
+    async def _generate():
+        generator = build_generator(settings)
+        try:
+            return await generator.generate(result, k)
+        finally:
+            await generator.aclose()
+
+    try:
+        answer = asyncio.run(_generate())
+    except GenerationError as error:
+        typer.secho(f"\n回答生成はスキップしました: {error}", fg="yellow")
+        return
+    typer.secho(f"\n回答 ({answer.model})", bold=True)
+    typer.echo(answer.text)
+
+
+# --------------------------------------------------------------------------- evaluation sets
+
+
+def _claude_judge(settings):
+    from decision_rag.evals.claude import ClaudeJSON
+
+    return ClaudeJSON(
+        api_key=settings.anthropic_api_key,
+        model=settings.anthropic_model,
+        cache_dir=settings.data_dir / "claude_cache",
+    )
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+@app.command("build-retrieval-set")
+def build_retrieval_set(
+    out: Path = typer.Option(Path("data/eval/retrieval_set.jsonl")),
+    n_single: int = 80,
+    n_multi: int = 60,
+    n_none_batches: int = 9,
+    target_single: int = 50,
+    target_multi: int = 40,
+    target_none: int = 25,
+    seed: int = typer.Option(20261201, help="Sampling seed; use a new one for a held-out set"),
+    exclude_set: Path | None = typer.Option(None, help="Existing set to stay disjoint from"),
+    pool_tree: Path | None = typer.Option(None, help="Extra tree whose navigator joins the pool"),
+    id_prefix: str = "",
+) -> None:
+    """Draft questions with Claude, pool DecisionRAG+BM25 top-10, judge every pooled passage."""
+    from decision_rag.evals import retrieval_set as rs
+
+    settings = get_settings()
+
+    async def _run():
+        client, claude = build_client(settings), _claude_judge(settings)
+        try:
+            navigator = build_navigator(settings, client)
+            navigators = [navigator]
+            if pool_tree:
+                navigators.append(build_navigator(settings, client, pool_tree))
+            corpus = list(navigator.corpus.values())
+            options: dict = {}
+            if exclude_set:
+                earlier = _read_jsonl(exclude_set)
+                options["exclude"] = frozenset(
+                    i for c in earlier for i in [*c["source_ids"], *c["gold"]]
+                )
+                options["avoid_questions"] = tuple(
+                    c["question"] for c in earlier if c["category"] == "none"
+                )
+            if seed != rs.SEED or id_prefix:
+                options.update(seed=seed, id_prefix=id_prefix)
+            cases, stats = await rs.build(
+                claude,
+                navigators,
+                build_bm25(settings),
+                corpus,
+                n_single=n_single,
+                n_multi=n_multi,
+                n_none_batches=n_none_batches,
+                targets={"single": target_single, "multi": target_multi, "none": target_none},
+                **options,
+            )
+            return cases, stats, navigator.corpus, claude.meter
+        finally:
+            await client.aclose()
+            await claude.aclose()
+
+    cases, stats, corpus, meter = asyncio.run(_run())
+    rs.write_jsonl(cases, out)
+    review = out.with_name(out.stem + "_review.md")
+    review.write_text(rs.review_markdown(cases, corpus), encoding="utf-8")
+    typer.echo(f"drafts {stats['drafts']}, labelled {stats['labelled']}")
+    typer.echo(f"drafted -> judged: {dict(stats['drafted_vs_final'])}")
+    typer.echo(f"selected: {dict(stats['selected'])} -> {out}")
+    typer.echo(f"review sample: {review}")
+    typer.echo(meter.line())
+
+
+@app.command("eval-retrieval")
+def eval_retrieval(
+    path: Path = typer.Argument(Path("data/eval/retrieval_set.jsonl")),
+    out: Path = typer.Option(Path("data/eval/last_retrieval.jsonl")),
+    tree: Path | None = typer.Option(None, help="Evaluate with another tree (e.g. a baseline)"),
+) -> None:
+    """DecisionRAG vs BM25 by category: single gold, multiple gold, no gold."""
+    settings = get_settings()
+    cases = _read_jsonl(path)
+    results = asyncio.run(_navigate([c["question"] for c in cases], tree))
+    bm25 = build_bm25(settings)
+
+    scores: dict[tuple[str, str], list] = {}
+    abstain = {"none": [], "answerable": []}
+    rows = []
+    for case, result in zip(cases, results, strict=True):
+        nav_ids = list(top_ids(result, 10))
+        bm25_ids = [h.provision.id for h in bm25.search(case["question"], 10)]
+        row = {
+            "case": case,
+            "decisionrag": nav_ids,
+            "bm25": bm25_ids,
+            "answerable": result.answerable,
+            "jev_requests": len(result.jev_requests),
+        }
+        if case["gold"]:
+            for system, ranked in (("DecisionRAG", nav_ids), ("BM25", bm25_ids)):
+                s = score_ranking(ranked, case["gold"])
+                scores.setdefault((system, case["category"]), []).append(s)
+                row[system] = s.__dict__
+            abstain["answerable"].append(abstained(result.answerable))
+        else:
+            abstain["none"].append(abstained(result.answerable))
+        rows.append(row)
+    out.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
+    )
+
+    metrics = ["hit_at_1", "recall_at_5", "all_gold_at_10", "reciprocal_rank", "ndcg_at_10"]
+    header = f"{'':<24}" + "".join(f"{m.replace('_at_', '@'):>14}" for m in metrics)
+    for category in ("single", "multi"):
+        n = len(scores.get(("DecisionRAG", category), []))
+        typer.secho(f"\n{category} gold (n={n})", bold=True)
+        typer.echo(header)
+        for system in ("DecisionRAG", "BM25"):
+            means = mean_scores(scores.get((system, category), []))
+            typer.echo(f"{system:<24}" + "".join(f"{means.get(m, 0):>14.2f}" for m in metrics))
+        hits = sum(s.hit_at_1 for s in scores.get(("DecisionRAG", category), []))
+        lo, hi = wilson(hits, n)
+        typer.echo(f"  DecisionRAG Hit@1 95% CI [{lo:.2f}, {hi:.2f}]")
+    n_none, n_ans = len(abstain["none"]), len(abstain["answerable"])
+    typer.secho(f"\nno gold (n={n_none})", bold=True)
+    typer.echo(f"  DecisionRAG abstained: {sum(abstain['none'])}/{n_none} (BM25 cannot abstain)")
+    typer.echo(f"  false abstentions on answerable: {sum(abstain['answerable'])}/{n_ans}")
+    jev = sum(r["jev_requests"] for r in rows) / len(rows)
+    typer.echo(f"\nJev requests per question: {jev:.1f}; per-case results: {out}")
+
+
+@app.command("build-generation-set")
+def build_generation_set(
+    retrieval_set: Path = typer.Argument(Path("data/eval/retrieval_set.jsonl")),
+    out: Path = typer.Option(Path("data/eval/generation_set.jsonl")),
+    single: int = 25,
+    multi: int = 20,
+    none: int = 15,
+) -> None:
+    """Reference key points (from gold passages only) for a subset of the retrieval set."""
+    from decision_rag.evals import generation as gen
+    from decision_rag.ingest.parse import load_corpus
+
+    settings = get_settings()
+    corpus = {p.id: p for p in load_corpus(settings.corpus_path)}
+
+    async def _run():
+        claude = _claude_judge(settings)
+        try:
+            rows = await gen.build_set(
+                claude,
+                _read_jsonl(retrieval_set),
+                corpus,
+                {"single": single, "multi": multi, "none": none},
+            )
+            return rows, claude.meter
+        finally:
+            await claude.aclose()
+
+    rows, meter = asyncio.run(_run())
+    out.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
+    )
+    typer.echo(f"{len(rows)} cases -> {out}")
+    typer.echo(meter.line())
+
+
+@app.command("eval-generation")
+def eval_generation(
+    path: Path = typer.Argument(Path("data/eval/generation_set.jsonl")),
+    run_name: str = typer.Option("", help="Output folder under data/eval/generation_runs/"),
+) -> None:
+    """Run navigation + answer generation on the set and grade every answer."""
+    import time as _time
+
+    from decision_rag.evals import generation as gen
+
+    settings = get_settings()
+    out_dir = (
+        settings.data_dir
+        / "eval"
+        / "generation_runs"
+        / (run_name or _time.strftime("%Y%m%d-%H%M%S"))
+    )
+
+    async def _run():
+        client, claude, generator = (
+            build_client(settings),
+            _claude_judge(settings),
+            build_generator(settings),
+        )
+        try:
+            navigator = build_navigator(settings, client)
+            summary = await gen.run(
+                _read_jsonl(path), navigator, generator, claude, navigator.corpus, out_dir
+            )
+            return summary, claude.meter
+        finally:
+            await client.aclose()
+            await claude.aclose()
+            await generator.aclose()
+
+    summary, meter = asyncio.run(_run())
+    typer.echo(json.dumps(summary, ensure_ascii=False, indent=2))
+    typer.echo(f"\nper-case results: {out_dir / 'results.jsonl'}")
+    typer.echo(f"judge {meter.line()}")
+
+
+# --------------------------------------------------------------------------- compliance PoC
+
+
+async def _decide(scenarios: list[str]) -> list[DecisionResult]:
+    settings = get_settings()
+    client = build_client(settings)
+    try:
+        pipeline = build_compliance(settings, client)
+        return list(await asyncio.gather(*(pipeline.decide(s) for s in scenarios)))
+    finally:
+        await client.aclose()
+
+
+@app.command()
+def decide(
+    scenario: str, as_json: bool = typer.Option(False, "--json", help="Full result as JSON")
+) -> None:
+    """(Compliance PoC) Decide one scenario with the truth tables."""
+    [result] = asyncio.run(_decide([scenario]))
+    if as_json:
+        typer.echo(result.model_dump_json(indent=2))
+        return
+    typer.secho(f"\n判定: {result.outcome.value}  (topic={result.topic})", bold=True)
+    typer.echo(result.summary)
+    for title, items in (("理由", result.reasons), ("条件・必要な対応", result.conditions)):
+        if items:
+            typer.echo(f"\n{title}:")
+            for r in items:
+                typer.echo(f"  - [{r.rule}] {r.message}")
+    if result.unresolved:
+        typer.echo("\n要確認事項:")
+        for u in result.unresolved:
+            typer.echo(f"  - {u}")
+    typer.echo("\n根拠条文:")
+    for c in result.citations:
+        typer.echo(f"  - {c.label} {c.caption} ({c.source})")
+
+
+@app.command("eval-decisions")
+def eval_decisions(
+    path: Path = typer.Argument(Path("data/eval/scenarios.jsonl")),
+    out: Path = typer.Option(Path("data/eval/last_run.jsonl"), help="Per-case results"),
+) -> None:
+    """(Compliance PoC) Topic and outcome accuracy on labelled scenarios."""
+    cases = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    results = asyncio.run(_decide([c["scenario"] for c in cases]))
+    outcome_ok = 0
+    confusion: Counter[tuple[str, str]] = Counter()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8") as f:
+        for case, result in zip(cases, results, strict=True):
+            ok = result.outcome.value == case["expected_outcome"]
+            outcome_ok += ok
+            confusion[(case["expected_outcome"], result.outcome.value)] += 1
+            typer.echo(
+                f"{'OK ' if ok else 'NG '}{case['id']:<32} "
+                f"expected={case['expected_outcome']:<26} got={result.outcome.value}"
+            )
+            f.write(
+                json.dumps(
+                    {"case": case, "result": result.model_dump(mode="json")}, ensure_ascii=False
+                )
+                + "\n"
+            )
+    typer.secho(f"\noutcome accuracy: {outcome_ok}/{len(cases)}", bold=True)
+
+
+@app.command()
+def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
+    """Run the HTTP API."""
+    import uvicorn
+
+    uvicorn.run("decision_rag.api:app", host=host, port=port)
+
+
+if __name__ == "__main__":
+    app()

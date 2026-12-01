@@ -1,0 +1,58 @@
+[project]
+name = "decision-rag"
+version = "0.1.0"
+description = "DecisionRAG (retriever-free retrieval with decision models) reproduced on Japanese privacy law, guidelines and Q&A, with retrieval and generation evals"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "nibura2002" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=2.15.0",
+    "fastapi>=0.165.0",
+    "httpx>=0.29.0",
+    "pydantic-settings>=2.16.3",
+    "pypdf[crypto]>=7.2.0",
+    "typer>=0.29.3",
+    "typesafe-sdk>=0.7.6",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[project.scripts]
+decision-rag = "decision_rag.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501"]  # long Japanese legal messages; the formatter owns line length
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["typer.Argument", "typer.Option", "pathlib.Path"]
+
+[tool.uv]
+# Rebuild the project when sources change, so non-editable installs (UV_NO_EDITABLE=1) stay
+# current. Needed on macOS setups that flag .venv files hidden: Python >= 3.11.12 then skips
+# the editable install's .pth file and `import decision_rag` fails.
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]

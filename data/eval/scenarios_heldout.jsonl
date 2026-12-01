@@ -1,0 +1,7 @@
+{"id": "ho_tp_health_to_parent", "scenario": "人事部で管理している社員の健康診断結果を、親会社（別法人）の人事部に送りたいと考えています。共同利用の公表はしておらず、社員の同意も取っていません。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "not_permitted"}
+{"id": "ho_tp_joint_use_published", "scenario": "グループ会社とポイントプログラムを共同運営しています。共同利用する項目・共同利用者の範囲・利用目的・管理責任者をプライバシーポリシーで事前に公表した上で、会員の氏名と購買履歴をグループ会社に渡します。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "permitted"}
+{"id": "ho_tp_child_abuse", "scenario": "当塾に通う児童に虐待の疑いがあり、児童相談所から児童と保護者の氏名・連絡先・通塾状況を教えてほしいと依頼されました。保護者の同意を得ることは難しい状況です。", "expected_topic": "sharing_personal_data_with_another_party", "expected_outcome": "permitted"}
+{"id": "ho_br_insider_usb", "scenario": "退職予定の営業社員が、顧客名簿1,500件分（氏名・会社名・電話番号）を私物のUSBメモリにコピーして持ち出していたことが分かりました。", "expected_topic": "reporting_a_personal_data_leak", "expected_outcome": "required"}
+{"id": "ho_br_wrong_parcel_no_question", "scenario": "本日、配送伝票の控え120件分を誤って別の取引先に郵送してしまいました。伝票には氏名・住所・電話番号が記載されています。単純な封入ミスです。", "expected_topic": "reporting_a_personal_data_leak", "expected_outcome": "not_required"}
+{"id": "ho_br_cloud_misconfig_attack", "scenario": "クラウドストレージの公開設定ミスにより会員約600名分の氏名とメールアドレスが外部から閲覧可能になっており、アクセスログから第三者によるダウンロードが確認されました。", "expected_topic": "reporting_a_personal_data_leak", "expected_outcome": "needs_review"}
+{"id": "ho_out_of_scope_overtime", "scenario": "従業員の残業代の計算方法について、深夜割増の扱いを知りたいです。", "expected_topic": null, "expected_outcome": "unsupported"}

@@ -1,0 +1,28 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+dist/
+
+# Generated: `decision-rag ingest` re-creates these from e-Gov
+data/raw/
+data/corpus.jsonl
+# Jev request/answer records contain the scenarios you sent; keep them out of git by default
+data/jev_cache/
+data/eval/last_run.jsonl
+data/tree.json
+data/claude_cache/
+data/eval/last_retrieval.jsonl
+data/eval/generation_runs/
+data/eval/pilot_retrieval*
+
+# Contain text of PPC guidelines / Q&A (verbatim or excerpted). PPC content may be reused
+# under PDL1.0 with attribution (see README), but these are kept out to keep the repo small;
+# `ingest` and the build-* commands re-create them from the official sources.
+data/eval/*_review.md
+data/tree_v1_baseline.json
+data/eval/generation_set.jsonl
+data/eval/last_*.jsonl
