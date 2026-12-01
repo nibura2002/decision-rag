@@ -216,7 +216,7 @@ def build_retrieval_set(
 def eval_retrieval(
     path: Path = typer.Argument(Path("data/eval/retrieval_set.jsonl")),
     out: Path = typer.Option(Path("data/eval/last_retrieval.jsonl")),
-    tree: Path | None = typer.Option(None, help="Evaluate with another tree (e.g. a baseline)"),
+    tree: Path | None = typer.Option(None, help="Evaluate with a different tree file"),
 ) -> None:
     """DecisionRAG vs BM25 by category: single gold, multiple gold, no gold."""
     settings = get_settings()

@@ -23,6 +23,6 @@ data/eval/pilot_retrieval*
 # under PDL1.0 with attribution (see README), but these are kept out to keep the repo small;
 # `ingest` and the build-* commands re-create them from the official sources.
 data/eval/*_review.md
-data/tree_v1_baseline.json
+data/tree_*.json
 data/eval/generation_set.jsonl
 data/eval/last_*.jsonl

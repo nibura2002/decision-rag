@@ -350,7 +350,7 @@ def parse_qa_lines(
 
     # Descriptions list every question, not just topic names: a Q&A chapter covers many
     # specific situations, and Jev can only expand the right chapter if it can see them.
-    # (Topic names alone made Jev prune the right chapter for most Q&A-only answers.)
+    # (Topic names alone do not tell Jev which situations a chapter answers.)
     by_pid = {p.id: p for p in provisions}
 
     def question_line(pid: str, width: int) -> str:
