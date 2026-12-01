@@ -26,8 +26,16 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = None
     anthropic_model: str = "claude-opus-5-5"
 
+    # Vector / hybrid search baselines (evaluation only).
+    openai_api_key: str | None = None
+    embedding_model: str = "text-embedding-3-large"
+
     data_dir: Path = Path("data")
     retrieval_top_k: int = 8
+
+    @property
+    def embeddings_dir(self) -> Path:
+        return self.data_dir / "embeddings" / self.embedding_model
 
     @property
     def tree_path(self) -> Path:

@@ -126,3 +126,67 @@ def test_qa_parsing_tags_descriptions_and_update_notes() -> None:
     [group] = groups
     for q in ("防犯カメラの映像", "録音した通話内容", "病歴は要配慮"):
         assert q in group.description
+
+
+def test_rrf_rewards_agreement_between_rankings() -> None:
+    from decision_rag.index.dense import rrf
+
+    fused = rrf([["a", "b", "c"], ["b", "d", "a"]], k=3)
+    assert fused[0] == "b"  # ranked 2nd and 1st beats 1st and 3rd
+    assert set(fused) == {"a", "b", "d"}
+
+
+def test_dense_index_ranks_by_cosine() -> None:
+    import numpy as np
+
+    from decision_rag.index.dense import DenseIndex
+
+    corpus = [provision(f"appi:{i}:1", "", "x") for i in range(3)]
+    vectors = np.array([[1, 0], [0, 1], [0.6, 0.8]], dtype=np.float32)
+    index = DenseIndex(corpus, vectors)
+    assert [p.id for p, _ in index.search(np.array([0, 1], np.float32), 2)] == [
+        "appi:1:1",
+        "appi:2:1",
+    ]
+
+
+async def test_extend_judgements_relabels_from_new_judgments() -> None:
+    from decision_rag.evals.retrieval_set import Judgement, PassageGrade, extend_judgements
+
+    corpus = {p.id: p for p in (provision(f"appi:{i}:1", "", f"text {i}") for i in range(4))}
+
+    class FakeClaude:
+        def __init__(self):
+            self.prompts = []
+
+        async def ask(self, *, prompt, **_):
+            self.prompts.append(prompt)
+            # the judge sees new passages as P01, P02 ...; the first one answers
+            return Judgement(
+                grades=[
+                    PassageGrade(passage_id="P01", grade="answers"),
+                    PassageGrade(passage_id="P02", grade="unrelated"),
+                ]
+            )
+
+    case = {
+        "id": "s1",
+        "category": "single",
+        "question": "q",
+        "gold": ["appi:0:1"],
+        "related": [],
+        "source_ids": ["appi:0:1"],
+    }
+    claude = FakeClaude()
+    [updated], stats = await extend_judgements(
+        claude,
+        [case],
+        corpus,
+        candidates=[["appi:0:1", "appi:2:1", "appi:3:1"]],
+        previously_judged=[{"appi:0:1", "appi:1:1"}],
+    )
+    assert len(claude.prompts) == 1 and "text 0" not in claude.prompts[0]  # only unjudged
+    assert updated["gold"] == ["appi:0:1", "appi:2:1"]
+    assert updated["category"] == "multi"
+    assert updated["judged"] == ["appi:0:1", "appi:1:1", "appi:2:1", "appi:3:1"]
+    assert stats["category_changes"] == {"single->multi": 1}

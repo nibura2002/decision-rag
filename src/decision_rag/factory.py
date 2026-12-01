@@ -49,3 +49,17 @@ def build_compliance(settings: Settings, client: JevClient) -> CompliancePipelin
         top_k=settings.retrieval_top_k,
         model=settings.typesafe_model,
     )
+
+
+async def build_baselines(settings: Settings):
+    """BM25, vector (OpenAI embeddings) and hybrid rankers. Caller closes `.embedder`."""
+    from decision_rag.index.dense import Baselines, DenseIndex, OpenAIEmbedder
+
+    corpus = load_corpus(settings.corpus_path)
+    embedder = OpenAIEmbedder(
+        api_key=settings.openai_api_key,
+        model=settings.embedding_model,
+        cache_dir=settings.embeddings_dir,
+    )
+    dense = await DenseIndex.build(corpus, embedder)
+    return Baselines(BM25Index(corpus), dense, embedder)

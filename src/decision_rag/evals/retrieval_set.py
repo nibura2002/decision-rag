@@ -395,3 +395,54 @@ def write_jsonl(rows: list[dict], path) -> None:
     path.write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
     )
+
+
+# --------------------------------------------------------------------------- pool extension
+
+
+async def extend_judgements(
+    claude: ClaudeJSON,
+    cases: list[dict],
+    corpus: dict[str, Provision],
+    candidates: list[list[str]],
+    previously_judged: list[set[str]],
+) -> tuple[list[dict], dict]:
+    """Judge passages a newly added system retrieves that were never in the pool.
+
+    Without this, a passage only the new system finds would count as wrong even when it
+    answers the question, and pooled recall would favour the systems that built the pool.
+    Labels are recomputed from all judgments, so a case's category can change
+    (for example single -> multi when the new system finds a second answering passage).
+    """
+
+    async def one(case: dict, cands: list[str], judged: set[str]) -> dict:
+        new = [pid for pid in dict.fromkeys(cands) if pid not in judged]
+        updated = dict(case)
+        if new:
+            grades = await judge_pool(claude, case["question"], [corpus[p] for p in new])
+            updated["gold"] = case["gold"] + [p for p in new if grades.get(p) == "answers"]
+            updated["related"] = case["related"] + [p for p in new if grades.get(p) == "related"]
+        gold = updated["gold"]
+        updated["category"] = "none" if not gold else "single" if len(gold) == 1 else "multi"
+        updated["gold_doc_types"] = sorted({corpus[g].doc_type for g in gold})
+        updated["judged"] = sorted(judged | set(new))
+        updated["pool_size"] = len(updated["judged"])
+        return updated
+
+    updated = await asyncio.gather(
+        *(one(c, cand, j) for c, cand, j in zip(cases, candidates, previously_judged, strict=True))
+    )
+    stats = {
+        "newly_judged": sum(
+            len(u["judged"]) - len(j) for u, j in zip(updated, previously_judged, strict=True)
+        ),
+        "category_changes": Counter(
+            f"{c['category']}->{u['category']}"
+            for c, u in zip(cases, updated, strict=True)
+            if c["category"] != u["category"]
+        ),
+        "gold_added": sum(
+            len(u["gold"]) - len(c["gold"]) for c, u in zip(cases, updated, strict=True)
+        ),
+    }
+    return list(updated), stats

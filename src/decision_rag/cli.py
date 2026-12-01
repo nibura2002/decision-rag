@@ -212,34 +212,115 @@ def build_retrieval_set(
     typer.echo(meter.line())
 
 
+@app.command("extend-judgements")
+def extend_judgements(
+    path: Path = typer.Argument(..., help="Retrieval set to extend in place"),
+    built_with_tree: list[Path] = typer.Option(
+        None, help="Tree(s) whose DecisionRAG top-10 formed the original pool (default: current)"
+    ),
+) -> None:
+    """Judge passages that vector / hybrid search (and the current DecisionRAG) retrieve but
+    that were never in the judged pool, then relabel every case from all judgments."""
+    from decision_rag.evals import retrieval_set as rs
+    from decision_rag.factory import build_baselines
+
+    settings = get_settings()
+    cases = _read_jsonl(path)
+
+    async def _run():
+        client, claude = build_client(settings), _claude_judge(settings)
+        baselines = await build_baselines(settings)
+        try:
+            current = build_navigator(settings, client)
+            original = [build_navigator(settings, client, t) for t in (built_with_tree or [])] or [
+                current
+            ]
+            questions = [c["question"] for c in cases]
+            ranked = await baselines.rank(questions)
+            now = await asyncio.gather(*(current.navigate(q) for q in questions))
+            judged: list[set[str]] = []
+            mismatched = 0
+            for case, r in zip(cases, ranked, strict=True):
+                if "judged" in case:
+                    judged.append(set(case["judged"]))
+                    continue
+                navs = await asyncio.gather(*(n.navigate(case["question"]) for n in original))
+                pool = {p.provision_id for nav in navs for p in nav.passages[:10]}
+                pool |= set(r["BM25"]) | set(case["source_ids"])
+                mismatched += len(pool) != case.get("pool_size", len(pool))
+                judged.append(pool | set(case["gold"]) | set(case["related"]))
+            candidates = [
+                r["Vector"] + r["Hybrid"] + [p.provision_id for p in nav.passages[:10]]
+                for r, nav in zip(ranked, now, strict=True)
+            ]
+            updated, stats = await rs.extend_judgements(
+                claude, cases, current.corpus, candidates, judged
+            )
+            return updated, stats, mismatched, claude.meter
+        finally:
+            await client.aclose()
+            await claude.aclose()
+            await baselines.embedder.aclose()
+
+    updated, stats, mismatched, meter = asyncio.run(_run())
+    if mismatched:
+        typer.secho(
+            f"warning: {mismatched} reconstructed pools differ in size from the "
+            "original; those cases may re-judge a few passages",
+            fg="yellow",
+        )
+    rs.write_jsonl(updated, path)
+    typer.echo(f"newly judged passages: {stats['newly_judged']}, gold added: {stats['gold_added']}")
+    typer.echo(f"category changes: {dict(stats['category_changes'])}")
+    typer.echo(f"updated {path}")
+    typer.echo(meter.line())
+
+
 @app.command("eval-retrieval")
 def eval_retrieval(
     path: Path = typer.Argument(Path("data/eval/retrieval_set.jsonl")),
     out: Path = typer.Option(Path("data/eval/last_retrieval.jsonl")),
     tree: Path | None = typer.Option(None, help="Evaluate with a different tree file"),
 ) -> None:
-    """DecisionRAG vs BM25 by category: single gold, multiple gold, no gold."""
+    """DecisionRAG vs BM25 / vector / hybrid by category: single, multiple and no gold.
+
+    Vector and hybrid search run when OPENAI_API_KEY is set; otherwise only BM25."""
     settings = get_settings()
     cases = _read_jsonl(path)
-    results = asyncio.run(_navigate([c["question"] for c in cases], tree))
-    bm25 = build_bm25(settings)
+    questions = [c["question"] for c in cases]
+    results = asyncio.run(_navigate(questions, tree))
+
+    if settings.openai_api_key:
+        from decision_rag.factory import build_baselines
+
+        async def _rank():
+            baselines = await build_baselines(settings)
+            try:
+                return await baselines.rank(questions)
+            finally:
+                await baselines.embedder.aclose()
+
+        rankings = asyncio.run(_rank())
+        systems = ["DecisionRAG", "Hybrid", "Vector", "BM25"]
+    else:
+        bm25 = build_bm25(settings)
+        rankings = [{"BM25": [h.provision.id for h in bm25.search(q, 10)]} for q in questions]
+        systems = ["DecisionRAG", "BM25"]
 
     scores: dict[tuple[str, str], list] = {}
     abstain = {"none": [], "answerable": []}
     rows = []
-    for case, result in zip(cases, results, strict=True):
-        nav_ids = list(top_ids(result, 10))
-        bm25_ids = [h.provision.id for h in bm25.search(case["question"], 10)]
+    for case, result, ranked in zip(cases, results, rankings, strict=True):
+        ranked = {"DecisionRAG": list(top_ids(result, 10)), **ranked}
         row = {
             "case": case,
-            "decisionrag": nav_ids,
-            "bm25": bm25_ids,
+            "rankings": ranked,
             "answerable": result.answerable,
             "jev_requests": len(result.jev_requests),
         }
         if case["gold"]:
-            for system, ranked in (("DecisionRAG", nav_ids), ("BM25", bm25_ids)):
-                s = score_ranking(ranked, case["gold"])
+            for system in systems:
+                s = score_ranking(ranked[system], case["gold"])
                 scores.setdefault((system, case["category"]), []).append(s)
                 row[system] = s.__dict__
             abstain["answerable"].append(abstained(result.answerable))
@@ -256,7 +337,7 @@ def eval_retrieval(
         n = len(scores.get(("DecisionRAG", category), []))
         typer.secho(f"\n{category} gold (n={n})", bold=True)
         typer.echo(header)
-        for system in ("DecisionRAG", "BM25"):
+        for system in systems:
             means = mean_scores(scores.get((system, category), []))
             typer.echo(f"{system:<24}" + "".join(f"{means.get(m, 0):>14.2f}" for m in metrics))
         hits = sum(s.hit_at_1 for s in scores.get(("DecisionRAG", category), []))
@@ -264,7 +345,10 @@ def eval_retrieval(
         typer.echo(f"  DecisionRAG Hit@1 95% CI [{lo:.2f}, {hi:.2f}]")
     n_none, n_ans = len(abstain["none"]), len(abstain["answerable"])
     typer.secho(f"\nno gold (n={n_none})", bold=True)
-    typer.echo(f"  DecisionRAG abstained: {sum(abstain['none'])}/{n_none} (BM25 cannot abstain)")
+    typer.echo(
+        f"  DecisionRAG abstained: {sum(abstain['none'])}/{n_none} "
+        "(the other systems always return a ranking)"
+    )
     typer.echo(f"  false abstentions on answerable: {sum(abstain['answerable'])}/{n_ans}")
     jev = sum(r["jev_requests"] for r in rows) / len(rows)
     typer.echo(f"\nJev requests per question: {jev:.1f}; per-case results: {out}")
