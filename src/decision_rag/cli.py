@@ -30,7 +30,7 @@ from decision_rag.factory import (
 )
 from decision_rag.ingest.egov import LAWS, fetch_law
 from decision_rag.ingest.parse import parse_law, write_corpus
-from decision_rag.ingest.ppc import PPC_DOCS, fetch_pdf, parse_ppc
+from decision_rag.ingest.ppc import PPC_DOCS, PPC_SECTOR_DOCS, fetch_pdf, parse_ppc
 from decision_rag.models import DecisionResult
 from decision_rag.navigation.evaluate import abstained, mean_scores, score_ranking, wilson
 from decision_rag.navigation.generate import GenerationError
@@ -53,7 +53,12 @@ def main(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
 
 
 @app.command()
-def ingest(force: bool = typer.Option(False, help="Re-download even if cached")) -> None:
+def ingest(
+    force: bool = typer.Option(False, help="Re-download even if cached"),
+    sector: bool = typer.Option(
+        False, help="Also the sector / public-sector guidelines and Q&A (about 2x the corpus)"
+    ),
+) -> None:
     """Download statutes (e-Gov) and PPC guidelines/Q&A (PDF); build the corpus and the tree."""
     settings = get_settings()
     provisions = []
@@ -64,7 +69,7 @@ def ingest(force: bool = typer.Option(False, help="Re-download even if cached"))
         provisions.extend(parsed)
     tree = build_tree(provisions, settings.raw_dir)
 
-    for doc in PPC_DOCS:
+    for doc in PPC_DOCS + (PPC_SECTOR_DOCS if sector else ()):
         parsed, groups, articles = parse_ppc(doc, fetch_pdf(doc, settings.raw_dir, force=force))
         typer.echo(f"{doc.title}: {len(parsed)} passages, {len(articles)} sections")
         provisions.extend(parsed)
@@ -405,7 +410,14 @@ def run_llm_baselines(
 
     from decision_rag.evals.benchmark import EMBED_PRICE
     from decision_rag.factory import build_baselines
-    from decision_rag.index.llm import RERANK_CANDIDATES, ClaudeReranker, LongContextRetriever
+    from decision_rag.index.llm import (
+        RERANK_CANDIDATES,
+        SHARD_TOKEN_BUDGET,
+        ClaudeReranker,
+        LongContextRetriever,
+        ShardedLongContext,
+        estimated_tokens,
+    )
     from decision_rag.ingest.parse import load_corpus
 
     settings = get_settings()
@@ -439,7 +451,21 @@ def run_llm_baselines(
             await baselines.embedder.aclose()
 
     async def _long_context():
-        retriever = LongContextRetriever(corpus, concurrency=4, **common)
+        if estimated_tokens(corpus) <= SHARD_TOKEN_BUDGET:
+            retriever = LongContextRetriever(corpus, concurrency=4, **common)
+        else:
+            retriever = ShardedLongContext(corpus, concurrency=4, **common)
+            sizes = []
+            for shard in retriever.shards:  # count_tokens is free; check before paying
+                counted = await shard.client.messages.count_tokens(
+                    model=settings.anthropic_model,
+                    system=shard.system,
+                    messages=[{"role": "user", "content": "x"}],
+                )
+                sizes.append(counted.input_tokens)
+            typer.echo(f"long context: {len(sizes)} shards, tokens {sizes}")
+            if max(sizes) > 1_000_000 - 20_000:
+                raise typer.Exit("a shard does not fit the context window")
         try:
             first = await retriever.rank(cases[0]["question"])  # writes the prompt cache
             rest = await asyncio.gather(*(retriever.rank(c["question"]) for c in cases[1:]))

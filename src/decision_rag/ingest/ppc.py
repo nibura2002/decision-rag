@@ -37,6 +37,9 @@ class PpcSource:
     file: str  # PDF file name on ppc.go.jp
     title: str  # display title used in labels
     kind: str  # "guideline" or "qa"
+    # Q&A numbered Q1-2-3 (three levels). Off elsewhere: the general Q&A has branch
+    # questions such as Q1-24-2 that stay part of Q1-24.
+    three_level: bool = False
 
 
 PPC_DOCS: tuple[PpcSource, ...] = (
@@ -57,6 +60,29 @@ PPC_DOCS: tuple[PpcSource, ...] = (
         "guideline",
     ),
     PpcSource("qa", "261030_appi_qa.pdf", "ガイドラインQ&A", "qa"),
+)
+
+# Sector-specific and public-sector guidelines and Q&A (`ingest --sector`). They restate
+# much of the general guidelines for one field, so they double the corpus with passages
+# that are close to, but not the same as, the ones above: a scale test with distractors.
+PPC_SECTOR_DOCS: tuple[PpcSource, ...] = (
+    PpcSource("fin", "240312_kinyubunya_GL.pdf", "金融分野ガイドライン", "guideline"),
+    PpcSource("finqa", "261001_kinyukikan_QA.pdf", "金融機関Q&A", "qa"),
+    PpcSource("med", "260401_iryoukaigo_guidance.pdf", "医療・介護ガイダンス", "guideline"),
+    PpcSource("medqa", "260401_iryoukaigo_guidance_QA.pdf", "医療・介護ガイダンスQ&A", "qa"),
+    PpcSource(
+        "pub", "261201_koutekibumon_guidelines.pdf", "ガイドライン（行政機関等編）", "guideline"
+    ),
+    PpcSource("pubqa", "261102_koutekibumon_qa.pdf", "Q&A（行政機関等編）", "qa", True),
+    PpcSource(
+        "tel", "260614_telecom_GLs_description.pdf", "電気通信事業ガイドライン解説", "guideline"
+    ),
+    PpcSource(
+        "post",
+        "260614_postal_survice_GLs_description.pdf",
+        "郵便事業分野ガイドライン解説",
+        "guideline",
+    ),
 )
 
 
@@ -92,7 +118,7 @@ def pdf_lines(path: Path) -> list[str]:
     lines: list[str] = []
     for page in PdfReader(str(path)).pages:
         text = normalize(page.extract_text() or "")
-        if text.count("....") >= 3 or text.count("…") >= 5:  # table of contents
+        if text.count("....") >= 3 or text.count("…") >= 5 or text.count("・・・") >= 3:  # TOC
             continue
         lines.extend(line.rstrip() for line in text.splitlines() if not _PAGE_NOISE.match(line))
     return lines
@@ -132,6 +158,7 @@ def _join(lines: list[str]) -> str:
 # Body headings that keep their number in the extracted text (only the deepest levels do;
 # the PDFs render most section numbers as list glyphs that text extraction drops).
 _NUMBERED = re.compile(r"^\s*(\d+(?:-\d+){3,5})\s+([^\s(][^。]{0,58})$")
+_CHAPTER = re.compile(r"^(?:[IVX]+\s|第\s*\d+\s*(?:章|部)\s)")  # I 総論 / 第2章 …
 _TOC_ENTRY = re.compile(r"^\s*(?:(\d+(?:-\d+)*)\s+)?(.+?)\s*$")
 
 
@@ -153,7 +180,8 @@ def toc_entries(path: Path) -> list[tuple[str | None, str]]:
             if re.search(r"\.{3,}", line):
                 title = re.sub(r"\s*\.{3,}.*$", "", pending + line).strip()
                 pending = ""
-                if title and title != "目次":
+                title = re.sub(r"^目\s*次\s*", "", title)
+                if title:
                     m = _TOC_ENTRY.match(title)
                     entries.append((m.group(1), m.group(2)))
             elif line.strip() and not line.strip().startswith(("目次", "個人情報")):
@@ -184,7 +212,12 @@ def parse_guideline(
     for number, title in toc:
         for i in range(cursor, len(lines)):
             if _is_heading_line(lines[i], title):
-                is_chapter = number is not None and "-" not in number or title.startswith("【")
+                is_chapter = (
+                    number is not None
+                    and "-" not in number
+                    or title.startswith("【")
+                    or bool(_CHAPTER.match(title))
+                )
                 boundaries.append((i, number, title, is_chapter))
                 cursor = i + 1
                 break
@@ -249,6 +282,19 @@ def parse_guideline(
 
 _Q = re.compile(r"^\s*Q(\d+)-(\d+)\s*(.*)$")
 _A = re.compile(r"^\s*A(\d+)-(\d+)\s*(.*)$")
+_Q3 = re.compile(r"^\s*Q(\d+)-(\d+-\d+)\s*(.*)$")  # Q1-2-3 (Q&A 行政機関等編)
+_A3 = re.compile(r"^\s*A(\d+)-(\d+-\d+)\s*(.*)$")
+# (問II-1) / (答) (金融機関Q&A)
+_Q_MON = re.compile(r"^\s*\(問([IVX]+)-(\d+)\)\s*(.*)$")
+_A_MON = re.compile(r"^\s*\(答\)\s*(.*)$")
+_ROMAN = {"I": 1, "V": 5, "X": 10}
+
+
+def _roman(text: str) -> int:
+    values = [_ROMAN[c] for c in text]
+    return sum(-v if i + 1 < len(values) and v < values[i + 1] else v for i, v in enumerate(values))
+
+
 _TAG = re.compile(r"^\s*\(([^()]{1,30})\)\s*$")
 _NOT_A_TAG = re.compile(
     r"^(令和|平成)\s*\d+\s*年\s*\d+\s*月"
@@ -267,23 +313,38 @@ def parse_qa(
 def parse_qa_lines(
     source: PpcSource, lines: list[str]
 ) -> tuple[list[Provision], list[GroupNode], list[ArticleNode]]:
+    q_re, a_re = (_Q3, _A3) if source.three_level else (_Q, _A)
     items: list[dict] = []
     tag = ""
     current: dict | None = None
     seen: set[str] = set()
     for line in lines:
+        if (
+            current
+            and current["marks"][0] == "問"
+            and not current["in_answer"]
+            and (m := _A_MON.match(line))
+        ):  # "(答)" would otherwise read as a topic tag
+            current["in_answer"] = True
+            current["a"].append(m.group(1))
+            continue
         if (m := _TAG.match(line)) and not _NOT_A_TAG.match(m.group(1)):
             tag = m.group(1)
             continue
         if m:
             continue  # an update note; not part of the question or answer text
-        if (m := _Q.match(line)) and f"{m.group(1)}-{m.group(2)}" in seen:
+        mon = False
+        if not (m := q_re.match(line)) and (m := _Q_MON.match(line)):
+            mon = True
+        if m and f"{m.group(1)}-{m.group(2)}" in seen:
             m = None  # a line that starts with a reference to an earlier question
         if m:
             seen.add(f"{m.group(1)}-{m.group(2)}")
             current = {
                 "num": f"{m.group(1)}-{m.group(2)}",
-                "major": int(m.group(1)),
+                "major": _roman(m.group(1)) if mon else int(m.group(1)),
+                "major_label": m.group(1),
+                "marks": ("問", "答") if mon else ("Q", "A"),
                 "tag": tag,
                 "q": [m.group(3)],
                 "a": [],
@@ -293,7 +354,10 @@ def parse_qa_lines(
             continue
         if current is None:
             continue
-        if (m := _A.match(line)) and m.group(1) + "-" + m.group(2) == current["num"]:
+        if not current["in_answer"] and current["marks"][0] == "問" and (m := _A_MON.match(line)):
+            current["in_answer"] = True
+            current["a"].append(m.group(1))
+        elif (m := a_re.match(line)) and m.group(1) + "-" + m.group(2) == current["num"]:
             current["in_answer"] = True
             current["a"].append(m.group(3))
         elif current["in_answer"]:
@@ -316,29 +380,31 @@ def parse_qa_lines(
             GroupNode(
                 id=group_id,
                 law_key=source.key,
-                title=f"{source.title} Q{item['major']}",
+                title=f"{source.title} {item['marks'][0]}{item['major_label']}",
                 description="",
                 article_ids=[],
             ),
         )
+        qm, am = item["marks"]
         # Consecutive questions sharing a topic tag form one mid-level node.
         group = groups[group_id]
         last = articles.get(group.article_ids[-1]) if group.article_ids else None
         if last is None or not last.label.endswith(f"（{item['tag']}）"):
             article_id = f"{source.key}_{item['num']}"
-            label = f"{source.title} Q{item['num']}〜（{item['tag']}）"
+            label = f"{source.title} {qm}{item['num']}〜（{item['tag']}）"
             last = articles[article_id] = ArticleNode(
                 id=article_id, group_id=group_id, label=label, description="", paragraph_ids=[]
             )
             group.article_ids.append(article_id)
         pid = f"{source.key}:Q{item['num']}:1"
-        label = f"{source.title} Q{item['num']}"
-        text = f"Q{item['num']} {question}\nA{item['num']} {answer}"
+        label = f"{source.title} {qm}{item['num']}"
+        answer_mark = am if qm == "問" else f"{am}{item['num']}"
+        text = f"{qm}{item['num']} {question}\n{answer_mark} {answer}"
         provisions.append(
             _provision(
                 source,
                 pid,
-                f"Q{item['num']}",
+                f"{qm}{item['num']}",
                 question[:60],
                 1,
                 label,

@@ -1,0 +1,53 @@
+{
+  "per_query": {
+    "DecisionRAG": {
+      "n": 81,
+      "p50_s": 0.888,
+      "p90_s": 0.957,
+      "mean_s": 0.854,
+      "usd_per_query": 0.006018,
+      "usd_per_1000_queries": 6.018,
+      "api_calls_per_query": 11.1
+    },
+    "Hybrid": {
+      "n": 81,
+      "p50_s": 0.215,
+      "p90_s": 0.258,
+      "mean_s": 0.228,
+      "usd_per_query": 1.3e-05,
+      "usd_per_1000_queries": 0.013,
+      "api_calls_per_query": 1.0
+    },
+    "Vector": {
+      "n": 81,
+      "p50_s": 0.163,
+      "p90_s": 0.241,
+      "mean_s": 0.182,
+      "usd_per_query": 1.3e-05,
+      "usd_per_1000_queries": 0.013,
+      "api_calls_per_query": 1.0
+    },
+    "BM25": {
+      "n": 81,
+      "p50_s": 0.047,
+      "p90_s": 0.053,
+      "mean_s": 0.047,
+      "usd_per_query": 0.0,
+      "usd_per_1000_queries": 0.0,
+      "api_calls_per_query": 0.0
+    }
+  },
+  "index_build": {
+    "BM25": {
+      "seconds": 0.24,
+      "usd": 0.0
+    },
+    "Vector": {
+      "seconds": 39.8,
+      "usd": 0.2318,
+      "tokens": 1782884
+    },
+    "passages": 4045,
+    "chars": 1608965
+  }
+}

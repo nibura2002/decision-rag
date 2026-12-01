@@ -28,3 +28,9 @@ data/eval/generation_set.jsonl
 data/eval/last_*.jsonl
 data/embeddings/
 data/llm_cache/
+
+# 2x-corpus scale test (DATA_DIR=data/x2): keep only the eval set and LLM run records
+data/x2/*
+!data/x2/eval/
+data/x2/eval/last_*.jsonl
+data/x2/eval/*_review.md

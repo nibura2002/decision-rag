@@ -128,6 +128,49 @@ def test_qa_parsing_tags_descriptions_and_update_notes() -> None:
         assert q in group.description
 
 
+def test_qa_parsing_mon_style_and_three_level_numbers() -> None:
+    from decision_rag.ingest.ppc import PpcSource, parse_qa_lines
+
+    mon = [
+        "(問II-1)公表されている情報も個人情報に当たるか。",
+        "(答)",
+        "要件に該当すれば個人情報に当たります。",
+        "(問II-2)住宅ローンの残高は個人情報か。",
+        "(答)",
+        "照合できれば該当します(問II-1参照)。",
+    ]
+    passages, groups, _ = parse_qa_lines(PpcSource("finqa", "x.pdf", "金融Q&A", "qa"), mon)
+    assert [p.id for p in passages] == ["finqa:QII-1:1", "finqa:QII-2:1"]
+    assert passages[0].text.startswith("問II-1 公表されている")
+    assert "\n答 要件に該当すれば" in passages[0].text
+    assert [g.id for g in groups] == ["finqa_g02"]
+
+    three = ["Q1-1-1 病院の運営に民間規律は適用されるか。", "A1-1-1 適用されます。"]
+    two_level = PpcSource("qa", "x.pdf", "Q&A", "qa")
+    # without three_level, Q1-1-1 reads as Q1-1 (as branch questions in the general Q&A do)
+    assert [p.id for p in parse_qa_lines(two_level, three)[0]] == ["qa:Q1-1:1"]
+    three_level = PpcSource("pubqa", "x.pdf", "Q&A", "qa", three_level=True)
+    [passage] = parse_qa_lines(three_level, three)[0]
+    assert passage.id == "pubqa:Q1-1-1:1"
+
+
+def test_long_context_shards_keep_documents_whole() -> None:
+    from decision_rag.index.llm import estimated_tokens, shard_corpus
+
+    corpus = [
+        provision(f"{doc}:{i}:1", "", "あ" * 1000)
+        for doc in ("a", "b", "c", "d")
+        for i in range(10)
+    ]
+    one_doc = estimated_tokens(corpus[:10])
+    assert len(shard_corpus(corpus, budget=10 * one_doc)) == 1
+    shards = shard_corpus(corpus, budget=int(2.5 * one_doc))
+    assert len(shards) == 2
+    assert [sorted({p.law_key for p in s}) for s in shards] == [["a", "b"], ["c", "d"]]
+    with pytest.raises(ValueError):
+        shard_corpus(corpus, budget=one_doc // 2)
+
+
 def test_rrf_rewards_agreement_between_rankings() -> None:
     from decision_rag.index.dense import rrf
 

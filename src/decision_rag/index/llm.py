@@ -5,7 +5,9 @@ with a general-purpose LLM (Claude) instead of a decision model:
 
 - LLM rerank:   vector search top-30 -> Claude orders the passages that answer the question
 - Long context: the whole corpus (~720k tokens) sits in a cached system prompt; Claude
-                lists the passages that answer the question
+                lists the passages that answer the question. A corpus larger than one
+                context window is split into shards, queried in parallel, and the shards'
+                picks are merged by one more listwise call (`ShardedLongContext`).
 
 Each call is recorded on disk with its latency and token usage (keyed by the request), so
 evaluation reruns are free and the reported time and cost are those of the live call.
@@ -16,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -28,6 +31,9 @@ from decision_rag.models import Provision
 # USD per million tokens, Claude Opus 5.5 (cache writes: 5-minute TTL, 1.25x input).
 PRICE_IN, PRICE_OUT, PRICE_CACHE_WRITE, PRICE_CACHE_READ = 4.0, 20.0, 5.0, 0.20
 RERANK_CANDIDATES = 30
+# Long-context sharding. Claude Opus 5.5 reads at most 1M tokens per request, output included.
+TOKENS_PER_CHAR = 0.89  # measured on this corpus: 718,603 tokens for 809k prompt characters
+SHARD_TOKEN_BUDGET = 800_000  # per shard, leaving room for the question and the output
 
 RERANK_SYSTEM = """\
 あなたは検索結果の並べ替えを行います。質問と、検索で得られた文書の抜粋（P01, P02, …）が与えられます。
@@ -172,13 +178,43 @@ class ClaudeReranker(_Recorded):
         return ranking
 
 
+def _passage_xml(p: Provision) -> str:
+    return f'<p id="{p.id}">{p.label}\n{p.text}</p>'
+
+
+def estimated_tokens(corpus: Sequence[Provision]) -> int:
+    return int(sum(len(_passage_xml(p)) + 1 for p in corpus) * TOKENS_PER_CHAR)
+
+
+def shard_corpus(
+    corpus: Sequence[Provision], budget: int = SHARD_TOKEN_BUDGET
+) -> list[list[Provision]]:
+    """The fewest shards that fit the budget, of about equal size, each made of whole
+    documents (a statute, a guideline or a Q&A is never split across shards)."""
+    docs: dict[str, list[Provision]] = {}
+    for p in corpus:
+        docs.setdefault(p.law_key, []).append(p)
+    total = estimated_tokens(corpus)
+    n = max(1, math.ceil(total / budget))
+    target = total / n
+    shards: list[list[Provision]] = [[]]
+    for passages in docs.values():
+        current = estimated_tokens(shards[-1])
+        if shards[-1] and len(shards) < n and current + estimated_tokens(passages) / 2 > target:
+            shards.append([])
+        shards[-1].extend(passages)
+    if any(estimated_tokens(s) > budget for s in shards):
+        raise ValueError("a document is too large to shard at document boundaries")
+    return shards
+
+
 class LongContextRetriever(_Recorded):
     """The whole corpus in a cached system prompt; Claude names the answering passages."""
 
     def __init__(self, corpus: Sequence[Provision], **kwargs):
         super().__init__(**kwargs)
         self.valid = {p.id for p in corpus}
-        corpus_text = "\n".join(f'<p id="{p.id}">{p.label}\n{p.text}</p>' for p in corpus)
+        corpus_text = "\n".join(_passage_xml(p) for p in corpus)
         self.system = [
             {
                 "type": "text",
@@ -201,3 +237,56 @@ class LongContextRetriever(_Recorded):
             ranking.invalid_ids = sum(i not in self.valid for i in output.passage_ids)
             self._save(key, output, ranking)
         return ranking
+
+
+class ShardedLongContext:
+    """Long context over a corpus larger than one context window.
+
+    Each shard (whole documents, ~equal size) is a `LongContextRetriever` with its own cached
+    prompt; all shards are asked in parallel. If no shard finds an answering passage the
+    question is declined; otherwise the shards' picks (interleaved, de-duplicated) are
+    ordered by one listwise call (`ClaudeReranker`), which also gives the final `answerable`.
+    Latency is the slowest shard plus the merge; cost is the sum of all calls.
+    """
+
+    def __init__(self, corpus: Sequence[Provision], *, concurrency: int, **kwargs):
+        self.shards = [
+            LongContextRetriever(s, concurrency=concurrency, **kwargs) for s in shard_corpus(corpus)
+        ]
+        self.merger = ClaudeReranker(concurrency=concurrency, **kwargs)
+        self.by_id = {p.id: p for p in corpus}
+
+    async def aclose(self) -> None:
+        for r in (*self.shards, self.merger):
+            await r.aclose()
+
+    async def rank(self, question: str) -> LLMRanking:
+        parts = await asyncio.gather(*(s.rank(question) for s in self.shards))
+        interleaved = [i for row in _zip_longest(*(p.ids for p in parts)) for i in row if i]
+        candidates = list(dict.fromkeys(interleaved))
+        calls = list(parts)
+        seconds = max(p.seconds for p in parts)
+        if any(p.answerable for p in parts) and candidates:
+            merged = await self.merger.rank(question, [self.by_id[i] for i in candidates])
+            calls.append(merged)
+            ids, answerable = merged.ids, merged.answerable
+            seconds += merged.seconds
+        else:
+            ids, answerable = candidates[:10], False
+        return LLMRanking(
+            ids=ids,
+            answerable=answerable,
+            invalid_ids=sum(p.invalid_ids for p in parts),
+            seconds=round(seconds, 3),
+            usd=sum(c.usd for c in calls),
+            input_tokens=sum(c.input_tokens for c in calls),
+            cache_read_tokens=sum(c.cache_read_tokens for c in calls),
+            cache_write_tokens=sum(c.cache_write_tokens for c in calls),
+            output_tokens=sum(c.output_tokens for c in calls),
+        )
+
+
+def _zip_longest(*lists: list[str]):
+    from itertools import zip_longest
+
+    return zip_longest(*lists, fillvalue=None)
