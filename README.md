@@ -1,282 +1,268 @@
-# DecisionRAG PoC — 個人情報保護法令・ガイドライン × TypeSafe Jev
+# DecisionRAG PoC — Japanese privacy law and guidelines × TypeSafe Jev
 
-> **English summary.** A runnable reproduction of *Retriever-Free Retrieval: Navigating Documents
-> with Decision Models* (DecisionRAG, [arXiv 2610.35868](https://arxiv.org/abs/2610.35868)) on Japanese
-> privacy law: 8 statutes from the e-Gov API plus the Personal Information Protection Commission's
-> guidelines and Q&A (2,408 passages, ~680k characters). A decision model (TypeSafe Jev) walks the
-> document tree instead of a retriever; Claude writes the answer. Includes reproducible retrieval
-> (single / multiple / no gold) and generation evals with pooled LLM judging and a held-out set.
-> On 81 held-out questions DecisionRAG reaches Hit@1 0.96 (single gold) and 0.95 (multiple gold),
-> on par with Claude listwise reranking of vector candidates (0.96 / 1.00) and whole-corpus long
-> context (1.00 / 0.97), and far above vector search (0.62 / 0.69), hybrid BM25+vector (0.62 /
-> 0.56) and BM25 (0.46 / 0.51). Its edge over the LLM approaches is cost and latency: 0.81 s and
-> $0.0045 per query vs 1.8 s / $0.046 (rerank) and 2.1 s / $0.19 (long context). The LLM approaches
-> recover more of the gold passages on multi-answer questions. A scale test that doubles the corpus
-> (4,045 passages, ~1.5M tokens, past one context window) keeps all three accurate (Hit@1 on
-> answerable questions: DecisionRAG 0.92, long context split into two shards 0.98, rerank 1.00);
-> long context's cost per query doubles to $0.41 with a 20 s p90, while DecisionRAG's rises by a
-> third to $0.006 at 0.89 s. Requires paid TypeSafe and Anthropic API keys
-> (OpenAI only for the vector baselines). Not legal advice.
+**English** | [日本語](README.ja.md)
 
-論文 [Retriever-Free Retrieval: Navigating Documents with Decision Models](https://arxiv.org/abs/2610.35868)
-（DecisionRAG, Wan et al., 2026）の構成を、日本の法令とガイドラインで再現した PoC です。
+A PoC that reproduces the method of [Retriever-Free Retrieval: Navigating Documents with Decision Models](https://arxiv.org/abs/2610.35868)
+(DecisionRAG, Wan et al., 2026) on Japanese statutes and regulatory guidelines.
 
-BM25 や埋め込みの検索器を使わず、**Jev（TypeSafe の decision model）が文書の木を上から辿って**根拠を探します。
-見つけた文書を Claude に渡して回答を生成します。
+There is no BM25 or embedding retriever. **Jev (TypeSafe's decision model) walks down the document tree** to find the evidence,
+and Claude writes the answer from the passages it finds.
 
-## 仕組み
+## How it works
 
 ```
 question
-  ├─ Jev: 131グループ（章・節など）を判定（候補ごとに Noul を1問、50件ずつ並列） → 上位8グループ
-  ├─ Jev: その配下の条・節を判定                                              → 上位12件
-  ├─ Jev: その配下のパッセージを判定                                          → 上位20件
-  ├─ Jev: 上位10件を Choice で並べ替え ＋ 「答えがあるか」の Noul
-  └─ Claude: 上位5件だけを根拠に、引用ラベル付きで回答
+  ├─ Jev: judge the 131 groups (chapters, sections, …) — one Noul per candidate, 50 per request in parallel → top 8 groups
+  ├─ Jev: judge the articles / sections under them                                                       → top 12
+  ├─ Jev: judge the passages under those                                                                 → top 20
+  ├─ Jev: rerank the top 10 with a Choice, plus a Noul asking "is the answer here at all?"
+  └─ Claude: answer from the top 5 passages only, with citation labels
 ```
 
-- 各階層では、質問と候補すべての説明文を1つのリクエストに入れ、候補ごとに「答えに必要な情報がここにあるか」を Noul で判定します。
-- 上位k件だけを下の階層に展開します。除外した候補は戻りません（論文の Algorithm 1）。
-- 問い合わせ時に、埋め込みや語彙のインデックスは使いません。
+- At each level, one request carries the question and the descriptions of all candidates, and a Noul per candidate asks "does this contain information needed to answer?".
+- Only the top k are expanded to the next level. Pruned candidates never come back (the paper's Algorithm 1).
+- No embedding or lexical index is used at query time.
 
-## 検索対象（2,408 パッセージ、約68万字）
+## Corpus (2,408 passages, ~680k characters)
 
-| 種類 | 文書 | パッセージ | 文字数 |
+| Type | Documents | Passages | Characters |
 |---|---|---|---|
-| 法令（e-Gov API） | 個人情報保護法・施行令・施行規則、番号法・施行令、次世代医療基盤法・施行令・施行規則、特定電子メール法・施行規則、不正アクセス禁止法 | 1,356（項単位） | 約24万字 |
-| ガイドライン（PPC の PDF） | 通則編、外国にある第三者への提供編、確認・記録義務編、仮名加工情報・匿名加工情報編 | 664（約600字ごとに分割） | 約24万字 |
-| Q&A（PPC の PDF） | 「個人情報の保護に関する法律についてのガイドライン」に関するQ&A | 388（Q&A 1組ずつ） | 約14万字 |
+| Statutes (e-Gov API) | Act on the Protection of Personal Information (APPI) with its Cabinet Order and Rules; My Number Act and Cabinet Order; Next-Generation Medical Infrastructure Act with its Order and Rules; Act on Regulation of Transmission of Specified Electronic Mail and its Rules; Unauthorized Computer Access Act | 1,356 (one per paragraph) | ~240k |
+| Guidelines (PPC PDFs) | APPI Guidelines: General Rules; Provision to Third Parties in Foreign Countries; Confirmation and Record-Keeping Obligations; Pseudonymously and Anonymously Processed Information | 664 (~600-character chunks) | ~240k |
+| Q&A (PPC PDF) | Q&A on the APPI Guidelines | 388 (one Q&A pair each) | ~140k |
 
-木構造（131グループ → 946条・節 → 2,408パッセージ）は、文書の構造をそのまま使っています。
+PPC = Personal Information Protection Commission, Japan's data protection authority. All documents are in Japanese.
 
-| 種類 | 第1階層 | 第2階層 | 第3階層 |
+The tree (131 groups → 946 articles / sections → 2,408 passages) follows each document's own structure.
+
+| Type | Level 1 | Level 2 | Level 3 |
 |---|---|---|---|
-| 法令 | 章・節 | 条 | 項 |
-| ガイドライン | 章 | 節 | 約600字のチャンク |
-| Q&A | Q の章 | 同じトピックが続く範囲 | Q&A 1組 |
+| Statutes | Chapter / section | Article | Paragraph |
+| Guidelines | Chapter | Section | ~600-character chunk |
+| Q&A | Q chapter | Run of questions sharing a topic | One Q&A pair |
 
-- 各ノードの説明文は Jev が展開するかを判断する材料です。
-- 法令とガイドラインは見出しと条文の冒頭を、Q&A は収録している各質問の要旨を説明文にしています。
-- ガイドラインの節は、PDF の目次で特定しています。本文から抽出したテキストでは見出し番号の多くが消えてしまうためです。
+- Node descriptions are what Jev reads to decide whether to expand a node.
+- Statute and guideline nodes are described by their headings and opening text; Q&A nodes list the gist of every question they contain.
+- Guideline sections are located with the PDF's table of contents, because most heading numbers are lost in the extracted body text.
 
-## 性能比較（jev-1.14.0 / claude-opus-5-5、ライブ実行）
+## Results (jev-1.14.0 / claude-opus-5-5, live runs)
 
-### 検索
+### Retrieval
 
-| 方式 | 内容 |
+| Method | Description |
 |---|---|
-| **DecisionRAG** | Jev が文書の木を辿る（このリポジトリの本体） |
-| ロングコンテキスト | 全文書（約72万トークン）を Claude Opus 5.5 のシステムプロンプトに入れ（プロンプトキャッシュを使用）、答えになっているパッセージを最大10件挙げさせる |
-| LLM リランキング | ベクトル検索の上位30件を Claude Opus 5.5 が読み、答えになっている順に並べ替える |
-| ハイブリッド検索 | BM25 とベクトル検索の上位100件ずつを RRF（Reciprocal Rank Fusion、k=60）で統合 |
-| ベクトル検索 | OpenAI `text-embedding-3-large` によるコサイン類似度 |
-| BM25 | 文字 bigram の BM25 |
+| **DecisionRAG** | Jev walks the document tree (this repository) |
+| Long context | The whole corpus (~720k tokens) goes in Claude Opus 5.5's system prompt (prompt-cached); Claude lists up to 10 passages that answer the question |
+| LLM rerank | Claude Opus 5.5 reads the top 30 vector-search results and orders the ones that answer |
+| Hybrid | Top 100 each from BM25 and vector search, fused with RRF (Reciprocal Rank Fusion, k=60) |
+| Vector | Cosine similarity over OpenAI `text-embedding-3-large` |
+| BM25 | BM25 over character bigrams |
 
-- 全方式とも同じパッセージ（法令は項、ガイドラインは約600字、Q&A は1組）を単位にしています。
-- ベクトル検索は「ラベル＋見出し＋本文」を埋め込みます。最長でも埋め込みモデルの入力上限内に収まるため、切り詰めはしていません。
-- ロングコンテキストと LLM リランキングは、「どれも答えていない」と返すこともできます。
-- 評価には2つのセットを使っています。
-  - **評価用セット（81問）**：開発中に一度も参照していない質問です。数値はこちらを基準にしてください。
-  - **開発用セット（110問）**：開発中の確認に使った質問です。費用の都合で、LLM を使う2方式は評価用セットでのみ実行しています。
-- 正解ラベルは、比較する全方式の上位10件を判定して作っています（「評価データの作り方」を参照）。
+- All methods retrieve the same units (paragraph for statutes, ~600 characters for guidelines, one pair for Q&A).
+- Vector search embeds "label + heading + text". Even the longest passage fits the embedding model's input limit, so nothing is truncated.
+- Long context and LLM rerank can also answer "nothing here answers the question".
+- Two question sets are used.
+  - **Held-out set (81 questions)**: never looked at during development. Treat these numbers as the reference.
+  - **Dev set (110 questions)**: used for checks during development. To save cost, the two LLM methods were run on the held-out set only.
+- Gold labels come from judging the top 10 of every compared method (see "How the eval sets were built").
 
-**評価用セット（81問）**
+**Held-out set (81 questions)**
 
-| | 件数 | 指標 | DecisionRAG | ロングコンテキスト | LLM リランキング | ハイブリッド | ベクトル | BM25 |
+| | n | Metric | DecisionRAG | Long context | LLM rerank | Hybrid | Vector | BM25 |
 |---|---|---|---|---|---|---|---|---|
-| 正解が1つ | 24 | Hit@1 | 0.96 [0.80, 0.99] | **1.00** | 0.96 | 0.62 | 0.62 | 0.46 |
+| Single gold | 24 | Hit@1 | 0.96 [0.80, 0.99] | **1.00** | 0.96 | 0.62 | 0.62 | 0.46 |
 | | | Recall@5 | 0.96 | **1.00** | 0.96 | 0.88 | 0.83 | 0.79 |
 | | | MRR@10 | 0.96 | **1.00** | 0.96 | 0.72 | 0.71 | 0.62 |
-| 正解が複数（2〜20件、中央値5件） | 39 | Hit@1 | 0.95 [0.83, 0.99] | 0.97 | **1.00** | 0.56 | 0.69 | 0.51 |
-| | | Recall@5（正解の何割が上位5件にあるか） | 0.51 | **0.62** | 0.60 | 0.37 | 0.41 | 0.27 |
-| | | AllGold@10（正解すべてが上位10件にあるか） | 0.13 | **0.31** | **0.31** | 0.13 | 0.13 | 0.03 |
+| Multiple gold (2–20, median 5) | 39 | Hit@1 | 0.95 [0.83, 0.99] | 0.97 | **1.00** | 0.56 | 0.69 | 0.51 |
+| | | Recall@5 (share of gold in the top 5) | 0.51 | **0.62** | 0.60 | 0.37 | 0.41 | 0.27 |
+| | | AllGold@10 (every gold in the top 10) | 0.13 | **0.31** | **0.31** | 0.13 | 0.13 | 0.03 |
 | | | nDCG@10 | 0.67 | **0.77** | 0.76 | 0.47 | 0.53 | 0.35 |
-| 正解なし | 18 | 「該当なし」と判断できた割合 | 15/18 | **18/18** | **18/18** | 判断できない | 判断できない | 判断できない |
-| 正解あり | 63 | 誤って「該当なし」とした割合 | 0/63 | 0/63 | 1/63 | – | – | – |
+| No gold | 18 | Correctly declined | 15/18 | **18/18** | **18/18** | cannot decline | cannot decline | cannot decline |
+| Has gold | 63 | Wrongly declined | 0/63 | 0/63 | 1/63 | – | – | – |
 
-**開発用セット（110問）**
+**Dev set (110 questions)**
 
-| | 件数 | 指標 | DecisionRAG | ハイブリッド | ベクトル | BM25 |
+| | n | Metric | DecisionRAG | Hybrid | Vector | BM25 |
 |---|---|---|---|---|---|---|
-| 正解が1つ | 38 | Hit@1 | **0.95** | 0.82 | 0.71 | 0.74 |
+| Single gold | 38 | Hit@1 | **0.95** | 0.82 | 0.71 | 0.74 |
 | | | Recall@5 | **0.95** | 0.92 | **0.95** | 0.84 |
-| 正解が複数 | 47 | Hit@1 | **0.96** | 0.62 | 0.70 | 0.55 |
+| Multiple gold | 47 | Hit@1 | **0.96** | 0.62 | 0.70 | 0.55 |
 | | | Recall@5 | **0.70** | 0.46 | 0.49 | 0.35 |
 | | | AllGold@10 | **0.51** | 0.23 | 0.34 | 0.15 |
 | | | nDCG@10 | **0.82** | 0.56 | 0.61 | 0.41 |
-| 正解なし | 25 | 「該当なし」と判断できた割合 | 18/25 | 判断できない | 判断できない | 判断できない |
+| No gold | 25 | Correctly declined | 18/25 | cannot decline | cannot decline | cannot decline |
 
-（[ ] は Wilson 法による95%信頼区間）
+([ ] = Wilson 95% confidence interval)
 
-### 検索の時間と費用
+### Retrieval time and cost
 
-評価用セットの81問で計測しました（Apple M3 Pro、日本からの接続）。
+Measured on the 81 held-out questions (Apple M3 Pro, connecting from Japan).
 
-| 方式 | 中央値 | 90パーセンタイル | API 呼び出し | 1問あたりの費用 | 1,000問あたり |
+| Method | Median | p90 | API calls | Cost per query | Per 1,000 queries |
 |---|---|---|---|---|---|
-| DecisionRAG | 0.81秒 | 0.87秒 | Jev 約9回 | $0.0045 | $4.45 |
-| ロングコンテキスト | 2.09秒 | 4.78秒 | Claude 1回（約72万トークン、キャッシュ読み込み） | $0.19 | 約$150〜190 |
-| LLM リランキング | 1.80秒 | 2.29秒 | 埋め込み1回 ＋ Claude 1回（約1万トークン） | $0.046 | $45.6 |
-| ハイブリッド検索 | 0.17秒 | 0.20秒 | 埋め込み1回 | $0.000013 | $0.013 |
-| ベクトル検索 | 0.14秒 | 0.16秒 | 埋め込み1回 | $0.000013 | $0.013 |
-| BM25 | 0.03秒 | 0.03秒 | なし | $0 | $0 |
+| DecisionRAG | 0.81 s | 0.87 s | ~9 Jev | $0.0045 | $4.45 |
+| Long context | 2.09 s | 4.78 s | 1 Claude (~720k tokens, cache read) | $0.19 | ~$150–190 |
+| LLM rerank | 1.80 s | 2.29 s | 1 embedding + 1 Claude (~10k tokens) | $0.046 | $45.6 |
+| Hybrid | 0.17 s | 0.20 s | 1 embedding | $0.000013 | $0.013 |
+| Vector | 0.14 s | 0.16 s | 1 embedding | $0.000013 | $0.013 |
+| BM25 | 0.03 s | 0.03 s | none | $0 | $0 |
 
-- DecisionRAG・ベクトル・ハイブリッド・BM25 は、1問ずつ順番に、キャッシュを使わずに計測しました。
-- LLM を使う2方式は、同時に4〜6件を実行し、それぞれの API 呼び出しの時間を計測しました。
-- ロングコンテキストの費用は、81問の平均です（最初の1回のキャッシュ書き込み $3.59 を含みます）。キャッシュが温まっている間は1問約 $0.145 です。キャッシュは5分間使われないと消えるので、間隔が空くたびに書き込み費用（約 $3.6）が再びかかります。
+- DecisionRAG, vector, hybrid and BM25 were timed one question at a time with caches bypassed.
+- The two LLM methods ran 4–6 questions concurrently; each API call was timed on its own.
+- Long context's cost is the average over 81 questions, including one $3.59 cache write. While the cache is warm a query costs ~$0.145. The cache expires after 5 idle minutes, and each gap pays the ~$3.6 write again.
 
-**事前準備（文書全体に1回）**
+**One-off preparation (whole corpus)**
 
-| 方式 | 時間 | 費用 |
+| Method | Time | Cost |
 |---|---|---|
-| DecisionRAG | 木の構築は `ingest` の中で行い、API は使いません | $0 |
-| ロングコンテキスト | 不要（ただし上記のキャッシュ書き込みが必要） | – |
-| ベクトル検索・ハイブリッド検索・LLM リランキング | 2,408パッセージ（約86万トークン）の埋め込みに20.8秒 | $0.11 |
-| BM25 | 0.13秒 | $0 |
+| DecisionRAG | The tree is built inside `ingest`, with no API calls | $0 |
+| Long context | None (but needs the cache write above) | – |
+| Vector, hybrid, LLM rerank | Embedding 2,408 passages (~860k tokens) took 20.8 s | $0.11 |
+| BM25 | 0.13 s | $0 |
 
-- 単価は次のとおりで、API が返したトークン数から計算しています。
-  - Jev（jev-1.14.0）：入力100万トークンあたり $0.042（出力は無料）
-  - `text-embedding-3-large`：100万トークンあたり $0.13
-  - Claude Opus 5.5：入力 $4、キャッシュ書き込み $5、キャッシュ読み込み $0.20、出力 $20（いずれも100万トークンあたり）
-- DecisionRAG の時間の大半は、木の階層を順に辿る Jev リクエストの往復です。同じ階層の候補が50件を超える場合は並列に送るため、文書が増えても時間は主に階層の深さで決まります。
-- 回答生成まで含めると、全体の時間は生成側（Claude、中央値8.6秒）が大半を占めます。
+- Prices are computed from the token counts the APIs return:
+  - Jev (jev-1.14.0): $0.042 per million input tokens (output is free)
+  - `text-embedding-3-large`: $0.13 per million tokens
+  - Claude Opus 5.5: per million tokens, input $4, cache write $5, cache read $0.20, output $20
+- Most of DecisionRAG's time is the round trips of Jev requests, one level after another. A level with more than 50 candidates is sent as parallel requests, so time depends mostly on tree depth, not corpus size.
+- With answer generation included, generation dominates end-to-end time (Claude, median 8.6 s).
 
-### 文書量を2倍にした場合
+### Doubling the corpus
 
-文書を約2.1倍（4,045パッセージ、約145万字、約150万トークン）に増やし、評価用セットの81問で同じ比較をしました。
+The corpus was grown ~2.1x (4,045 passages, ~1.45M characters, ~1.5M tokens) and the same comparison was run on the 81 held-out questions.
 
-- 追加した文書は、個人情報保護委員会の分野別・行政機関向けのガイドラインと Q&A です（金融分野ガイドライン、金融機関Q&A、医療・介護ガイダンスと Q&A、ガイドライン・Q&A（行政機関等編）、電気通信事業・郵便事業分野ガイドラインの解説）。
-  - どれも通則編と同じ論点を分野ごとに言い直しているので、似ているが別の文書が倍に増える、という条件の試験になります。
-- **ロングコンテキストは100万トークンの枠に入らない**ため、文書単位で2つに分け（約74万・76万トークン）、並列に問い合わせ、両方が挙げたパッセージを Claude がもう一度並べ替える構成にしました（[index/llm.py](src/decision_rag/index/llm.py) の `ShardedLongContext`）。どちらの分割も「該当なし」と答えた質問はそのまま「該当なし」とします。
-- 正解ラベルは、追加した文書の中で新たに上位に挙がったパッセージを同じ方法で判定し直しています（`extend-judgements`）。
-  - 正解は247件から416件に増え、81問中46問で追加文書にも正解がありました。そのため12問が「正解が1つ」から「複数」に、2問が「正解なし」から「複数」に移っています。
-  - 正解が増えると Recall@5 は機械的に下がるので、規模の影響は主に Hit@1 と nDCG@10 で見てください。
+- The added documents are the PPC's sector-specific and public-sector guidelines and Q&A: finance-sector guideline, Q&A for financial institutions, medical and nursing-care guidance and its Q&A, guidelines and Q&A for administrative organs, and the explanations of the telecommunications and postal-sector guidelines.
+  - Each restates the points of the General Rules for one field, so the test doubles the corpus with passages that are similar but not the same.
+- **Long context no longer fits a 1M-token window.** The corpus is split by whole documents into two shards (~740k and ~760k tokens) that are queried in parallel. Claude then reranks the passages both shards picked (`ShardedLongContext` in [index/llm.py](src/decision_rag/index/llm.py)). If both shards find nothing, the question is declined.
+- Gold labels were extended by judging, the same way, the passages from the new documents that the methods now ranked high (`extend-judgements`).
+  - Gold passages grew from 247 to 416, and 46 of the 81 questions now also have gold in the new documents. As a result, 12 questions moved from single to multiple gold and 2 from no gold to multiple gold.
+  - More gold per question lowers Recall@5 mechanically, so read the effect of scale mainly from Hit@1 and nDCG@10.
 
-**精度（正解ありの全質問。元の文書 63問 → 2倍 65問）**
+**Accuracy (all questions with gold: original 63 → doubled 65)**
 
-| 方式 | Hit@1 | nDCG@10 | 「該当なし」と判断できた割合 |
+| Method | Hit@1 | nDCG@10 | Correctly declined |
 |---|---|---|---|
 | DecisionRAG | 0.95 → 0.92 | 0.78 → 0.67 | 15/18 → 13/16 |
-| ロングコンテキスト（2倍では2分割） | 0.98 → 0.98 | 0.86 → **0.87** | 18/18 → 16/16 |
-| LLM リランキング | 0.98 → **1.00** | 0.83 → 0.77 | 18/18 → 16/16 |
-| ハイブリッド検索 | 0.59 → 0.65 | 0.59 → 0.56 | 判断できない |
-| ベクトル検索 | 0.67 → 0.66 | 0.62 → 0.54 | 判断できない |
-| BM25 | 0.49 → 0.48 | 0.47 → 0.43 | 判断できない |
+| Long context (2 shards when doubled) | 0.98 → 0.98 | 0.86 → **0.87** | 18/18 → 16/16 |
+| LLM rerank | 0.98 → **1.00** | 0.83 → 0.77 | 18/18 → 16/16 |
+| Hybrid | 0.59 → 0.65 | 0.59 → 0.56 | cannot decline |
+| Vector | 0.67 → 0.66 | 0.62 → 0.54 | cannot decline |
+| BM25 | 0.49 → 0.48 | 0.47 → 0.43 | cannot decline |
 
-2倍の文書での内訳（正解が1つ 12問、複数 53問）：
+Breakdown on the doubled corpus (12 single gold, 53 multiple gold):
 
-| | 指標 | DecisionRAG | ロングコンテキスト | LLM リランキング | ハイブリッド | ベクトル | BM25 |
+| | Metric | DecisionRAG | Long context | LLM rerank | Hybrid | Vector | BM25 |
 |---|---|---|---|---|---|---|---|
-| 正解が1つ（12問） | Hit@1 | **1.00** | **1.00** | **1.00** | 0.58 | 0.58 | 0.42 |
-| 正解が複数（53問） | Hit@1 | 0.91 | 0.98 | **1.00** | 0.66 | 0.68 | 0.49 |
+| Single gold (12) | Hit@1 | **1.00** | **1.00** | **1.00** | 0.58 | 0.58 | 0.42 |
+| Multiple gold (53) | Hit@1 | 0.91 | 0.98 | **1.00** | 0.66 | 0.68 | 0.49 |
 | | Recall@5 | 0.39 | **0.59** | 0.51 | 0.36 | 0.34 | 0.27 |
 | | AllGold@10 | 0.11 | **0.47** | 0.26 | 0.15 | 0.08 | 0.09 |
 | | nDCG@10 | 0.59 | **0.84** | 0.72 | 0.50 | 0.49 | 0.37 |
-| 正解あり（65問） | 誤って「該当なし」とした割合 | 0/65 | 1/65 | 1/65 | – | – | – |
+| Has gold (65) | Wrongly declined | 0/65 | 1/65 | 1/65 | – | – | – |
 
-**時間と費用（1問あたり。元の文書 → 2倍）**
+**Time and cost per query (original → doubled)**
 
-| 方式 | 中央値 | 90パーセンタイル | 費用 | API 呼び出し |
+| Method | Median | p90 | Cost | API calls |
 |---|---|---|---|---|
-| DecisionRAG | 0.81秒 → 0.89秒 | 0.87秒 → 0.96秒 | $0.0045 → $0.0060 | Jev 9.4回 → 11.1回 |
-| ロングコンテキスト | 2.09秒 → 4.26秒 | 4.78秒 → 20.1秒 | $0.19 → $0.41 | Claude 1回 → 3回（分割2回＋統合1回） |
-| LLM リランキング | 1.80秒 → 1.65秒 | 2.29秒 → 2.14秒 | $0.046 → $0.052 | 変わらず |
-| ハイブリッド / ベクトル / BM25 | 0.17 / 0.14 / 0.03秒 → 0.22 / 0.16 / 0.05秒 | – | 変わらず | 変わらず |
+| DecisionRAG | 0.81 s → 0.89 s | 0.87 s → 0.96 s | $0.0045 → $0.0060 | Jev 9.4 → 11.1 |
+| Long context | 2.09 s → 4.26 s | 4.78 s → 20.1 s | $0.19 → $0.41 | Claude 1 → 3 (2 shards + 1 merge) |
+| LLM rerank | 1.80 s → 1.65 s | 2.29 s → 2.14 s | $0.046 → $0.052 | unchanged |
+| Hybrid / Vector / BM25 | 0.17 / 0.14 / 0.03 s → 0.22 / 0.16 / 0.05 s | – | unchanged | unchanged |
 
-- ロングコンテキストのキャッシュ書き込みは $3.59 → $7.51（2分割の合計）になりました。キャッシュが温まっている間の費用は1問約 $0.32 で、元の文書の約2.2倍です。
-- 分割した各呼び出しの中央値は2.1秒で、元の文書の1回分と同じです。合計が遅くなるのは、遅い方の分割を待ったうえで統合の呼び出し（中央値1.7秒）が加わるためです。約75万トークンの呼び出しは、まれに20〜50秒かかることがあり、分割が増えるほどその影響を受けやすくなります。
-- 埋め込みの事前計算は 2,408 → 4,045 パッセージで 20.8秒・$0.11 → 39.8秒・$0.23 でした。
+- Long context's cache write went from $3.59 to $7.51 (both shards together). With a warm cache a query costs ~$0.32, about 2.2x the original.
+- Each shard call has a median of 2.1 s, the same as the single call on the original corpus. The total is slower because it waits for the slower shard and then adds the merge call (median 1.7 s). Calls of ~750k tokens occasionally take 20–50 s, and more shards make that tail more likely to hit.
+- Pre-computing embeddings went from 20.8 s / $0.11 (2,408 passages) to 39.8 s / $0.23 (4,045 passages).
 
-### 生成（開発用セットから60問：正解あり45、正解なし15。検索は DecisionRAG）
+### Generation (60 dev-set questions: 45 with gold, 15 without; retrieval by DecisionRAG)
 
-| 指標 | 結果 |
+| Metric | Result |
 |---|---|
-| 要点カバー率（全要点の平均。部分的な記述は0.5点） | 0.94 |
-| 要点をすべて満たした回答 | 37/45（0.82）[0.69, 0.91] |
-| 根拠のない主張を含まない回答（正解あり） | 42/45（0.93） |
-| 正解ありの質問に「答えられない」と返した割合 | 1/45 |
-| 正解文書が回答生成に渡された割合 | 44/45 |
-| 正解文書が渡された場合に、その文書を引用した割合 | 44/44 |
-| 正解なしの質問に「答えられない」と返した割合 | 15/15 |
-| 根拠のない主張を含まない回答（正解なし） | 14/15 |
-| 引用ラベルがすべて渡した文書に一致した割合 | 46/47 |
-| レイテンシ（回答生成のみ、p50 / p90） | 8.6秒 / 12.1秒 |
-| 回答1件あたりのコスト（Claude） | $0.025 |
+| Key-point coverage (mean over all key points; partial = 0.5) | 0.94 |
+| Answers covering every key point | 37/45 (0.82) [0.69, 0.91] |
+| Answers with no unsupported claim (has gold) | 42/45 (0.93) |
+| "Cannot answer" on a question that has gold | 1/45 |
+| Gold passage passed to the generator | 44/45 |
+| Gold passage cited, when it was passed | 44/44 |
+| "Cannot answer" on a question with no gold | 15/15 |
+| Answers with no unsupported claim (no gold) | 14/15 |
+| Every citation label matches a passed passage | 46/47 |
+| Latency (generation only, p50 / p90) | 8.6 s / 12.1 s |
+| Cost per answer (Claude) | $0.025 |
 
-## 考察
+## Analysis
 
-- **「質問と文書を一緒に読む」方式が、精度では上位を占める**
-  - 上位3方式（DecisionRAG、ロングコンテキスト、LLM リランキング）は、いずれも質問が来てから、質問と候補を一緒に読んで「答えているか」を判断します。
-  - 事前に作ったベクトルや語の一致で比べる3方式（ハイブリッド、ベクトル、BM25）は、正解が1つの質問の1位正解率が 0.46〜0.62 にとどまります。上位5件までには正解を含むことが多いものの、似た話題の文書の中から実際に答えている1件を選び切れません。
-- **精度だけならロングコンテキストと LLM リランキングが DecisionRAG と同等以上**
-  - 正解が1つの質問では、3方式とも 0.96〜1.00 でほぼ並びます。
-  - 正解が複数ある質問では、正解を上位5件に含める割合がロングコンテキスト 0.62、LLM リランキング 0.60 で、DecisionRAG（0.51）を上回ります。
-  - 「該当なし」の判断も、LLM を使う2方式は 18/18 でした（DecisionRAG は 15/18）。
-- **DecisionRAG の強みは費用と速度**
-  - 1問あたりの費用は、LLM リランキングの約10分の1、ロングコンテキストの約40分の1です。時間も約2分の1です。
-  - 1,000問あたりでは、DecisionRAG $4.5、LLM リランキング $46、ロングコンテキスト $150〜190 です。
-  - 精度の差は「正解が複数」の質問で目立つ程度なので、問い合わせが多い用途では DecisionRAG、少数の質問で取りこぼしを最小にしたい用途では LLM を使う2方式、という使い分けになります。
-- **文書が増えると、ロングコンテキストは精度を保つが費用と待ち時間が増える**
-  - 元の文書（約72万トークン）は 100万トークンの枠にぎりぎり収まりましたが、2倍では入らず、分割が必要でした。
-  - 分割しても精度は落ちず、正解が複数ある質問ではむしろ最も多く拾いました（AllGold@10 0.47）。分割ごとに最大10件ずつ候補が挙がり、それを統合して並べ替えるためです。
-  - その代わり、1問あたりの費用は2.2倍（$0.41）、90パーセンタイルの待ち時間は4倍（20秒）になりました。費用は文書量にほぼ比例して増え続けます。
-  - キャッシュが切れるたびに書き込み費用（2倍の文書で約 $7.5）がかかり、存在しないパッセージ ID を挙げることもありました（元の文書で4件、2倍で1件）。
-- **DecisionRAG は費用が緩やかに増え、精度は少し下がる**
-  - 文書が2.1倍になっても、費用は1.35倍、時間は1.1倍でした。最上位の候補（グループ）が増えた分だけ Jev の呼び出しが増えますが、下の階層は上位k件しか展開しないためです。
-  - 正解が1つの質問では 12/12 で1位に正解を出しました。一方、正解が複数ある質問での取りこぼしは増えました（nDCG@10 0.78 → 0.67）。似た内容のグループが増えたのに、各階層で残す件数（上位8グループ、12条・節）は同じなので、正解を含む枝の一部が刈り込まれやすくなります。
-  - 文書の規模に合わせて各階層で残す件数を増やす、ベクトル検索の候補を最終段に加える、といった調整の余地があります。
-- **DecisionRAG は正解を取り切れていない**
-  - 評価用セットの「正解が複数」の質問（正解223件）で、DecisionRAG の上位10件に入ったのは127件です。
-  - ベクトル検索の上位10件と合わせると161件まで増えます（ロングコンテキストは141件、LLM リランキングは133件）。
-  - 木の枝刈りで落とした文書は後から拾えないので、ベクトル検索の上位候補を最終段の判定対象に加える構成（論文の「DecisionRAG + dense candidates」）が有望です。
-- **ハイブリッド検索はこのコーパスでは伸びない**
-  - 正解が1つの質問では BM25 より良いものの、正解が複数の質問ではベクトル検索単独より低くなりました（Hit@1：0.56 対 0.69）。
-  - 文字 bigram の BM25 は言い換えの多い質問で順位が大きく外れるため、RRF で統合すると良い候補の順位まで押し下げてしまうことがあります。
-- **木の説明文の質が性能を左右する**
-  - 除外したノードは戻らないため、第1階層の説明文が中身を表していないと、正しい章ごと除外されます。
-  - Q&A の章は、トピック名だけでは中身が判断できないため、収録している各質問の要旨を説明文に含めています。
-  - 論文も、説明文が貧弱な文書構造では検索が悪化することを限界として挙げています。
-- **生成の失敗は主に検索側に由来する**
-  - 正解文書が渡された場合、回答はその文書を引用しています（44/44）。
-  - 根拠がない場合は推測せずに「答えられない」と返します。
-  - 残る課題は、引用形式の揺れ（`【同 [6]】` のような書き方）と、まれな一般知識の補足です。
+- **Methods that read the question together with the documents take the top places**
+  - The top three (DecisionRAG, long context, LLM rerank) all read the question and the candidates together at query time and judge "does this answer it?".
+  - The three that compare precomputed vectors or term matches (hybrid, vector, BM25) reach only 0.46–0.62 Hit@1 on single-gold questions. The gold is often in their top 5, but they cannot pick out the one passage that actually answers among passages on the same topic.
+- **On accuracy alone, long context and LLM rerank match or beat DecisionRAG**
+  - On single-gold questions the three are close (0.96–1.00).
+  - On multiple-gold questions, the share of gold in the top 5 is 0.62 for long context and 0.60 for LLM rerank, above DecisionRAG's 0.51.
+  - Both LLM methods also declined 18/18 no-gold questions (DecisionRAG 15/18).
+- **DecisionRAG's strength is cost and speed**
+  - Per query it costs about a tenth of LLM rerank and a fortieth of long context, at about half the time.
+  - Per 1,000 queries: DecisionRAG $4.5, LLM rerank $46, long context $150–190.
+  - The accuracy gap shows mainly on multiple-gold questions. For high query volumes DecisionRAG fits; to minimize misses on a few questions, the LLM methods fit.
+- **As the corpus grows, long context keeps its accuracy but gets more expensive and slower**
+  - The original corpus (~720k tokens) only just fit the 1M-token window; the doubled one did not and had to be split.
+  - Splitting did not hurt accuracy, and on multiple-gold questions it recovered the most gold (AllGold@10 0.47), because each shard proposes up to 10 candidates and the merge reranks them all.
+  - In exchange, cost per query rose 2.2x ($0.41) and the p90 wait 4x (20 s). Cost keeps growing roughly in proportion to corpus size.
+  - Each cache expiry pays the write again (~$7.5 on the doubled corpus), and it sometimes names passage IDs that do not exist (4 on the original corpus, 1 on the doubled one).
+- **DecisionRAG's cost grows slowly; its accuracy drops a little**
+  - With 2.1x the documents, cost rose 1.35x and time 1.1x. More top-level groups mean more Jev calls, but lower levels only expand the top k.
+  - It ranked the gold first on 12/12 single-gold questions. On multiple-gold questions it missed more (nDCG@10 0.78 → 0.67): there are more similar groups, but the number kept per level (top 8 groups, 12 articles / sections) is unchanged, so more branches that hold gold get pruned.
+  - Possible adjustments: keep more candidates per level as the corpus grows, or add vector-search candidates at the last step.
+- **DecisionRAG does not recover all the gold**
+  - On the held-out multiple-gold questions (223 gold passages), 127 were in DecisionRAG's top 10.
+  - Adding vector search's top 10 raises that to 161 (long context 141, LLM rerank 133).
+  - Passages pruned from the tree cannot come back, so adding vector-search candidates to the final judging step (the paper's "DecisionRAG + dense candidates") looks promising.
+- **Hybrid search does not help on this corpus**
+  - It beats BM25 on single-gold questions, but on multiple-gold questions it falls below vector search alone (Hit@1 0.56 vs 0.69).
+  - Character-bigram BM25 ranks badly on paraphrased questions, and RRF can drag good vector candidates down with it.
+- **Node descriptions drive performance**
+  - Pruned nodes never come back, so a level-1 description that does not reflect its contents drops the right chapter entirely.
+  - Topic names alone do not reveal what a Q&A chapter covers, so its description lists the gist of every question in it.
+  - The paper also names poorly described document structures as a limitation.
+- **Generation failures mostly come from retrieval**
+  - When the gold passage is passed, the answer cites it (44/44).
+  - Without evidence it says it cannot answer rather than guessing.
+  - Remaining issues are citation-format drift (labels like `【同 [6]】`, "ibid.") and occasional general-knowledge additions.
 
-### 評価の限界
+### Limitations
 
-- 正解ラベルは Claude（Opus 5.5）の判定で、人によるレビューは一部の抜粋にとどまります。
-  - ロングコンテキストと LLM リランキングも同じ Claude Opus 5.5 を使っているため、判定役と判断の傾向が似ていて、これらに有利に出ている可能性があります。
-- 正解候補は、比較した全方式の上位10件を合わせたもの（プール）から判定しています。どの方式も拾わなかった正解は数えられないため、Recall は実際より高めに出ている可能性があります。
-- 件数は数十問単位で、信頼区間は広めです。
-- 埋め込みモデルは1種類だけで、日本語特化モデルや専用のリランカー（cross-encoder）とは比べていません。
-- LLM を使う2方式は評価用セットだけで実行しています。生成の評価は開発用セットの質問を使っており、検索は DecisionRAG のみで、各設定で1回ずつしか実行していません。
-- 論文は Jev 1.13、ここでは 1.14 を使っています。文書規模も論文（数千〜268万段落）より小さく、この結果が大規模なコーパスにそのまま当てはまるとは限りません。
-- 2倍の試験は1回だけの実行です。分割したロングコンテキストの統合と正解ラベルの判定は、どちらも同じ Claude Opus 5.5 なので、上記の判定の偏りはこの構成でも残ります。
+- Gold labels are Claude (Opus 5.5) judgments; human review covered only a sample.
+  - Long context and LLM rerank use the same Claude Opus 5.5, so they may share the judge's tendencies and be favored.
+- Candidates for gold are the pooled top 10 of all compared methods. Gold that no method retrieved is never counted, so recall may be overestimated.
+- The sets have tens of questions each, so confidence intervals are wide.
+- Only one embedding model was tested; no Japanese-specific embedding model or dedicated cross-encoder reranker.
+- The two LLM methods ran on the held-out set only. The generation eval uses dev-set questions with DecisionRAG retrieval only, and each configuration ran once.
+- The paper used Jev 1.13; this repository uses 1.14. The corpus is also smaller than the paper's (thousands to 2.68M paragraphs), so the results may not carry over to much larger corpora.
+- The doubled-corpus test ran once. The sharded long context's merge and the gold labels both use Claude Opus 5.5, so the judge bias above applies there too.
 
-## 評価データの作り方
+## How the eval sets were built
 
-### 検索用（`data/eval/retrieval_set.jsonl`、`data/eval/heldout_retrieval_set.jsonl`）
+### Retrieval (`data/eval/retrieval_set.jsonl`, `data/eval/heldout_retrieval_set.jsonl`)
 
-1. **質問の下書き**（Claude）
-   - **単一**：1つのパッセージから1問作ります。文体は4種類（素直、言い換え、具体的事項、業務場面）で、そのパッセージにしか書かれていない事例・条件・数値を問うよう指示しています。
-   - **複数**：ガイドラインまたは Q&A のパッセージと、それが引用する条文（例：法第27条第1項）の組から、両方の情報が必要な質問を作ります。
-   - **正解なし**：検索対象外の内容を問う質問を7つの観点で作ります（外国法、他の法分野、対象外の業法、条例、法令に数値の定めがない事項、統計、製品選定）。
-2. **プール**：DecisionRAG の上位10件、BM25 の上位10件、下書きの元にしたパッセージを合わせます。
-3. **判定**：Claude が、プール内の各パッセージを「答えている / 関連はある / 無関係」に分類します。
-4. **ラベル付け**：「答えている」と判定された件数で分類します（0件 → 正解なし、1件 → 単一、2件以上 → 複数）。
-   - 下書き時の意図ではなく、判定結果で決めています。このコーパスでは、ガイドラインが条文を引用し、Q&A が同じ論点を扱うため、単一のつもりで作った質問の多くが実際には複数の正解を持ちます。
-5. **追加判定**：比較対象の各方式（ベクトル、ハイブリッド、LLM リランキング、ロングコンテキスト）と現在の DecisionRAG の上位10件のうち、まだ判定していないパッセージを同じ方法で判定し、正解ラベルを更新します（`uv run decision-rag extend-judgements`）。
-   - プールに入っていない方式で見つかった正解を「不正解」と数えないためです。
-6. **評価用セット**は、開発用セットとは別の乱数シードで作り、開発用セットで使ったパッセージや質問とは重ならないようにしています。
+1. **Draft questions** (Claude)
+   - **Single**: one question from one passage, in four styles (plain, paraphrased, specific detail, business scenario), asking about a case, condition or number that only that passage states.
+   - **Multiple**: from a guideline or Q&A passage and the article it cites (e.g. APPI Article 27(1)), a question that needs both.
+   - **No gold**: questions outside the corpus from seven angles (foreign law, other areas of law, sector laws not included, local ordinances, numbers the statutes do not set, statistics, product choice).
+2. **Pool**: DecisionRAG's top 10, BM25's top 10 and the source passage.
+3. **Judge**: Claude labels each pooled passage as answers / related / unrelated.
+4. **Label**: by the number of "answers" passages (0 → no gold, 1 → single, 2+ → multiple).
+   - The category comes from the judgments, not the drafting intent. In this corpus guidelines cite articles and the Q&A covers the same points, so many questions drafted as single turn out to have several gold passages.
+5. **Extend**: passages in the top 10 of each compared method (vector, hybrid, LLM rerank, long context) and the current DecisionRAG that were never judged are judged the same way, and labels are updated (`uv run decision-rag extend-judgements`).
+   - This keeps a method from being scored wrong for gold that the original pool missed.
+6. **The held-out set** uses a different random seed from the dev set and shares no passages or questions with it.
 
-### 生成用（`data/eval/generation_set.jsonl`）
+### Generation (`data/eval/generation_set.jsonl`)
 
-- 開発用セットから60問を選び、正解ありの質問には、正解文書だけから Claude が要点（1〜4個）と模範回答を作ります。
-- このファイルは正解文書から作った要点を含むため、リポジトリには含めていません。`uv run decision-rag build-generation-set` で再作成できます（Claude の費用は約$0.6）。
-- 採点は2段階です。
-  - **Claude の判定**：要点ごとに covered / partial / missing、コンテキストに根拠のない主張の列挙、回答が「答えられない」趣旨かどうか。
-  - **コードによる判定**：引用ラベルが渡した文書と一致するか、正解文書を引用しているか。
+- 60 questions from the dev set. For each question with gold, Claude writes 1–4 key points and a reference answer from the gold passages only.
+- The file contains key points derived from the gold passages, so it is not in the repository. Rebuild it with `uv run decision-rag build-generation-set` (~$0.6 of Claude).
+- Grading has two parts:
+  - **Claude**: each key point covered / partial / missing; a list of claims not supported by the context; whether the answer declines.
+  - **Code**: whether citation labels match the passed passages, and whether the gold passage is cited.
 
-## 使い方
+## Usage
 
 ```bash
 export UV_NO_EDITABLE=1
@@ -290,7 +276,7 @@ uv sync
 cp .env.example .env
 ```
 
-`.env` に `TYPESAFE_API_KEY` と `ANTHROPIC_API_KEY` を設定します。ベクトル検索・ハイブリッド検索と比較する場合は `OPENAI_API_KEY` も設定します（未設定なら BM25 とだけ比較します）。
+Set `TYPESAFE_API_KEY` and `ANTHROPIC_API_KEY` in `.env`. To compare with vector and hybrid search, also set `OPENAI_API_KEY` (without it, only BM25 is compared).
 
 ```bash
 uv run decision-rag ingest
@@ -299,6 +285,8 @@ uv run decision-rag ingest
 ```bash
 uv run decision-rag ask "お客さんの名簿を、知り合いの会社に勝手に渡してもいいですか？" --trace
 ```
+
+(The example asks: "May I hand my customer list to an acquaintance's company without asking?" Questions and answers are in Japanese.)
 
 ```bash
 uv run decision-rag eval-retrieval data/eval/heldout_retrieval_set.jsonl
@@ -312,9 +300,9 @@ uv run decision-rag bench-retrieval --index-build
 uv run decision-rag run-llm-baselines data/eval/heldout_retrieval_set.jsonl
 ```
 
-LLM を使う2方式を実行します（81問で約 $19）。結果は `data/eval/llm_runs/` に保存され、以降の `eval-retrieval` と `extend-judgements` に自動で含まれます。
+This runs the two LLM methods (~$19 for 81 questions). Results are saved to `data/eval/llm_runs/` and are picked up by later `eval-retrieval` and `extend-judgements` runs.
 
-文書量を2倍にした比較は、別のデータディレクトリで同じコマンドを実行します（LLM を使う2方式で約 $38）。
+To run the doubled-corpus comparison, use a separate data directory with the same commands (~$38 for the two LLM methods).
 
 ```bash
 DATA_DIR=data/x2 uv run decision-rag ingest --sector
@@ -340,75 +328,75 @@ uv run decision-rag eval-generation --run-name my-run
 uv run decision-rag serve
 ```
 
-API の `POST /v1/answers` に `{"question": "..."}` を送ると、探索結果と回答が返ります。
+`POST /v1/answers` with `{"question": "..."}` returns the navigation result and the answer.
 
-- 検索用の評価データを作り直す場合は `uv run decision-rag build-retrieval-set` を実行します（110問規模で Claude の費用は約$10）。
-- Claude と Jev の呼び出しは、すべてリクエスト内容をキーにしてディスクに記録しています（`data/claude_cache/`、`data/jev_cache/`）。同じ内容の再実行には費用がかからず、どの判定も後から確認できます。
+- To rebuild the retrieval eval set, run `uv run decision-rag build-retrieval-set` (~$10 of Claude for ~110 questions).
+- Every Claude and Jev call is recorded on disk, keyed by the request (`data/claude_cache/`, `data/jev_cache/`). Re-running the same request is free, and every judgment can be inspected later.
 
-> この Mac では `.venv` 内のファイルに macOS の hidden フラグが付き、Python 3.11.12 以降が
-> editable install の `.pth` を読み飛ばします。`UV_NO_EDITABLE=1` で通常インストールにして回避しています。
+> On this Mac, files in `.venv` get the macOS hidden flag, and Python 3.11.12+ skips hidden
+> `.pth` files from editable installs. `UV_NO_EDITABLE=1` switches to a regular install to avoid this.
 
-## 構成
+## Layout
 
-| ファイル | 役割 |
+| File | Role |
 |---|---|
-| [ingest/egov.py](src/decision_rag/ingest/egov.py)・[ingest/ppc.py](src/decision_rag/ingest/ppc.py) | 法令の JSON と PPC の PDF を取り込み（目次で節を特定し、Q&A を1組ずつに分割） |
-| [navigation/tree.py](src/decision_rag/navigation/tree.py) | 文書の木構造 |
-| [navigation/navigator.py](src/decision_rag/navigation/navigator.py) | 論文の Algorithm 1（各階層で上位k件を残し、最後に Choice で並べ替え） |
-| [navigation/generate.py](src/decision_rag/navigation/generate.py) | Claude による回答生成 |
-| [index/dense.py](src/decision_rag/index/dense.py) | ベクトル検索（OpenAI 埋め込み）とハイブリッド検索（RRF） |
-| [index/llm.py](src/decision_rag/index/llm.py) | LLM リランキングとロングコンテキスト（Claude） |
-| [evals/retrieval_set.py](src/decision_rag/evals/retrieval_set.py) | 検索評価データの作成（下書き → プール → 判定 → 追加判定） |
-| [evals/generation.py](src/decision_rag/evals/generation.py) | 生成評価データの作成、実行、採点 |
-| [questions.py](src/decision_rag/questions.py) | Jev への質問文と探索予算（`NAV_BUDGET`） |
-| [jev/client.py](src/decision_rag/jev/client.py) | Jev の呼び出し。全リクエストを記録・再生し、失敗は例外として扱う |
+| [ingest/egov.py](src/decision_rag/ingest/egov.py), [ingest/ppc.py](src/decision_rag/ingest/ppc.py) | Ingest statute JSON and PPC PDFs (sections located via the table of contents; Q&A split into pairs) |
+| [navigation/tree.py](src/decision_rag/navigation/tree.py) | Document tree |
+| [navigation/navigator.py](src/decision_rag/navigation/navigator.py) | The paper's Algorithm 1 (keep the top k per level, then rerank with a Choice) |
+| [navigation/generate.py](src/decision_rag/navigation/generate.py) | Answer generation with Claude |
+| [index/dense.py](src/decision_rag/index/dense.py) | Vector search (OpenAI embeddings) and hybrid search (RRF) |
+| [index/llm.py](src/decision_rag/index/llm.py) | LLM rerank and long context, including sharded long context (Claude) |
+| [evals/retrieval_set.py](src/decision_rag/evals/retrieval_set.py) | Retrieval eval set (draft → pool → judge → extend) |
+| [evals/generation.py](src/decision_rag/evals/generation.py) | Generation eval set, runs and grading |
+| [questions.py](src/decision_rag/questions.py) | All question wording sent to Jev, and the navigation budget (`NAV_BUDGET`) |
+| [jev/client.py](src/decision_rag/jev/client.py) | Jev calls; records and replays every request, and raises on failure |
 
-[decisions/](src/decision_rag/decisions/) には、Jev の判定と真理値表で法的結論（第三者提供の可否、漏えい等報告の要否）を出すサンプルも含めています（`decide` / `eval-decisions` コマンド）。
+[decisions/](src/decision_rag/decisions/) also has a sample that turns Jev judgments into legal conclusions with truth tables (whether a third-party provision is allowed, whether a breach must be reported): the `decide` / `eval-decisions` commands.
 
-## テスト
+## Tests
 
 ```bash
 uv run pytest
 ```
 
-API キーなしで実行できます。
+No API keys needed.
 
-## データの出典と再配布
+## Data sources and redistribution
 
-このリポジトリには、ソースコード、評価用の質問と正解パッセージ ID（`data/eval/*.jsonl`）だけを含めています。
-法令・ガイドライン・Q&A の本文は含めていません。`uv run decision-rag ingest` を実行すると、利用者の手元で公式の配布元から取得します。
+This repository contains only source code and the eval questions with gold passage IDs (`data/eval/*.jsonl`, `data/x2/eval/*.jsonl`).
+It does not contain the text of the statutes, guidelines or Q&A. `uv run decision-rag ingest` downloads them from the official sources on your machine.
 
-| データ | 出典 | 備考 |
+| Data | Source | Notes |
 |---|---|---|
-| 個人情報保護法ほか8法令 | [e-Gov 法令検索 / 法令API v2](https://laws.e-gov.go.jp/)（デジタル庁） | 法令は著作権法第13条により権利の目的となりません |
-| 個人情報保護法ガイドライン4編（通則編、外国にある第三者への提供編、第三者提供時の確認・記録義務編、仮名加工情報・匿名加工情報編） | [個人情報保護委員会](https://www.ppc.go.jp/personalinfo/legal/) | 取得時点の版を使用しています（ファイル名は [ingest/ppc.py](src/decision_rag/ingest/ppc.py) を参照） |
-| 「個人情報の保護に関する法律についてのガイドライン」に関するQ&A | [個人情報保護委員会](https://www.ppc.go.jp/personalinfo/faq/APPI_QA/) | 同上 |
-| 分野別・行政機関向けのガイドラインと Q&A（2倍の試験のみ。金融分野、金融機関Q&A、医療・介護ガイダンスと Q&A、行政機関等編のガイドラインと Q&A、電気通信事業・郵便事業分野ガイドラインの解説） | [個人情報保護委員会](https://www.ppc.go.jp/personalinfo/legal/guidelines/) | 同上 |
-| 評価用の質問と正解ラベル | このリポジトリで Claude（claude-opus-5-5）により作成 | 作成手順は「評価データの作り方」を参照 |
+| APPI and 7 other statutes | [e-Gov Law Search / Law API v2](https://laws.e-gov.go.jp/) (Digital Agency) | Statutes are not subject to copyright (Copyright Act, Article 13) |
+| APPI Guidelines, 4 volumes (General Rules; Provision to Third Parties in Foreign Countries; Confirmation and Record-Keeping Obligations; Pseudonymously and Anonymously Processed Information) | [Personal Information Protection Commission](https://www.ppc.go.jp/personalinfo/legal/) | The version current at download time (file names in [ingest/ppc.py](src/decision_rag/ingest/ppc.py)) |
+| Q&A on the APPI Guidelines | [Personal Information Protection Commission](https://www.ppc.go.jp/personalinfo/faq/APPI_QA/) | Same as above |
+| Sector-specific and public-sector guidelines and Q&A (doubled-corpus test only: finance sector, Q&A for financial institutions, medical and nursing-care guidance and Q&A, guidelines and Q&A for administrative organs, explanations of the telecommunications and postal-sector guidelines) | [Personal Information Protection Commission](https://www.ppc.go.jp/personalinfo/legal/guidelines/) | Same as above |
+| Eval questions and gold labels | Created in this repository with Claude (claude-opus-5-5) | See "How the eval sets were built" |
 
-**個人情報保護委員会のコンテンツについて**
+**About the PPC content**
 
-- 個人情報保護委員会のウェブサイトのコンテンツは、[同サイトの利用規約](https://www.ppc.go.jp/notice/kiyaku/)により「公共データ利用規約（第1.0版）」（PDL1.0）に準拠した条件で利用できます。
-  - 利用の条件は、出典の記載と、編集・加工した場合にその旨を記載することです。
-- このリポジトリの評価用の質問（`data/eval/retrieval_set.jsonl`、`data/eval/heldout_retrieval_set.jsonl`）の一部は、次の資料をもとに Claude で作成した派生物です（2026年12月1日に利用）。
+- Under the [PPC website's terms of use](https://www.ppc.go.jp/notice/kiyaku/), its content may be used on terms compatible with the Public Data License (Version 1.0) (PDL1.0).
+  - The conditions are to credit the source and, when content is edited or processed, to say so.
+- Some eval questions in this repository (`data/eval/retrieval_set.jsonl`, `data/eval/heldout_retrieval_set.jsonl`) are derivatives created with Claude from the following materials (used on December 1, 2026). The attributions are kept in the original Japanese form that PDL1.0 asks for.
   - 出典：「個人情報の保護に関する法律についてのガイドライン」（通則編、外国にある第三者への提供編、第三者提供時の確認・記録義務編、仮名加工情報・匿名加工情報編）（個人情報保護委員会）（https://www.ppc.go.jp/personalinfo/legal/）を加工して作成
   - 出典：「「個人情報の保護に関する法律についてのガイドライン」に関するQ&A」（個人情報保護委員会）（https://www.ppc.go.jp/personalinfo/faq/APPI_QA/）を加工して作成
-- 2倍の試験の正解ラベル（`data/x2/eval/heldout_retrieval_set.jsonl`）は、上記に加えて次の資料のパッセージ ID を含みます。
+- The gold labels of the doubled-corpus test (`data/x2/eval/heldout_retrieval_set.jsonl`) also contain passage IDs from the following materials.
   - 出典：「金融分野における個人情報保護に関するガイドライン」「金融機関における個人情報保護に関するQ&A」「医療・介護関係事業者における個人情報の適切な取扱いのためのガイダンス」及び同Q&A、「個人情報の保護に関する法律についてのガイドライン（行政機関等編）」及び同Q&A、「電気通信事業における個人情報等の保護に関するガイドラインの解説」「郵便事業分野における個人情報保護に関するガイドラインの解説」（個人情報保護委員会）（https://www.ppc.go.jp/personalinfo/legal/）を加工して作成
-- これらの質問や回答は、個人情報保護委員会が作成したものではありません。
+- These questions and answers were not created by the PPC.
 
-**API の出力について**
+**About API outputs**
 
-- Jev・Claude・OpenAI の出力（`data/jev_cache/`、`data/claude_cache/`、`data/llm_cache/`、`data/embeddings/`）はリポジトリに含めていません。
-- TypeSafe の [Master Customer Agreement](https://typesafe.ai/legal/mca) は、出力を使ったモデルの蒸留・模倣モデルの学習を禁じています（2.3(b)）。このリポジトリの評価データや結果を、そうした目的に使わないでください。
+- Outputs of Jev, Claude and OpenAI (`data/jev_cache/`, `data/claude_cache/`, `data/llm_cache/`, `data/embeddings/`) are not in the repository.
+- TypeSafe's [Master Customer Agreement](https://typesafe.ai/legal/mca) prohibits using outputs to distill models or train imitation models (2.3(b)). Do not use this repository's eval data or results for those purposes.
 
-本文を含む派生ファイル（`data/corpus.jsonl`、`data/tree.json`、`data/eval/*_review.md`、`data/eval/generation_set.jsonl`）は、リポジトリを軽く保つため `.gitignore` で除外しています。
-`ingest` と `build-*` コマンドで再作成できます。これらを公開する場合は、上記の出典と加工した旨を記載してください。
+Derived files that contain document text (`data/corpus.jsonl`, `data/tree.json`, `data/eval/*_review.md`, `data/eval/generation_set.jsonl`, and everything under `data/x2/` except `data/x2/eval/`) are excluded with `.gitignore` to keep the repository small.
+They can be rebuilt with `ingest` and the `build-*` commands. If you publish them, credit the sources above and note that they were processed.
 
-手法は Wan et al. (2026) の論文に基づく独自の実装で、論文著者や TypeSafe 社とは関係ありません。
+The method is an independent implementation based on Wan et al. (2026) and is not affiliated with the paper's authors or TypeSafe.
 
-## ライセンス
+## License
 
-ソースコードは [MIT License](LICENSE) です。法令本文は著作権の対象外です。個人情報保護委員会のコンテンツには PDL1.0 が適用されます（上記のとおり）。
+Source code is under the [MIT License](LICENSE). Statute text is not subject to copyright. PPC content is under PDL1.0, as described above.
 
-これは技術検証用の PoC であり、法的助言ではありません。
+This is a technical PoC, not legal advice.
