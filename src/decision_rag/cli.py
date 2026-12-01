@@ -249,9 +249,13 @@ def extend_judgements(
                 pool |= set(r["BM25"]) | set(case["source_ids"])
                 mismatched += len(pool) != case.get("pool_size", len(pool))
                 judged.append(pool | set(case["gold"]) | set(case["related"]))
+            llm_runs = _load_llm_runs(path)
             candidates = [
-                r["Vector"] + r["Hybrid"] + [p.provision_id for p in nav.passages[:10]]
-                for r, nav in zip(ranked, now, strict=True)
+                r["Vector"]
+                + r["Hybrid"]
+                + [p.provision_id for p in nav.passages[:10]]
+                + [i for runs in llm_runs.values() for i in runs.get(q, {}).get("ids", [])]
+                for q, r, nav in zip(questions, ranked, now, strict=True)
             ]
             updated, stats = await rs.extend_judgements(
                 claude, cases, current.corpus, candidates, judged
@@ -307,25 +311,43 @@ def eval_retrieval(
         rankings = [{"BM25": [h.provision.id for h in bm25.search(q, 10)]} for q in questions]
         systems = ["DecisionRAG", "BM25"]
 
+    # LLM baselines run with `run-llm-baselines` join when every question has a ranking.
+    llm_runs = {
+        name: runs
+        for name, runs in _load_llm_runs(path).items()
+        if all(q in runs for q in questions)
+    }
+    systems = systems[:1] + list(llm_runs) + systems[1:]
+
     scores: dict[tuple[str, str], list] = {}
-    abstain = {"none": [], "answerable": []}
+    # abstention: DecisionRAG's companion Noul, or an LLM baseline's `answerable: false`
+    abstain: dict[tuple[str, str], list[bool]] = {}
     rows = []
     for case, result, ranked in zip(cases, results, rankings, strict=True):
-        ranked = {"DecisionRAG": list(top_ids(result, 10)), **ranked}
+        q = case["question"]
+        ranked = {
+            "DecisionRAG": list(top_ids(result, 10)),
+            **ranked,
+            **{name: runs[q]["ids"] for name, runs in llm_runs.items()},
+        }
+        declined = {
+            "DecisionRAG": abstained(result.answerable),
+            **{name: not runs[q]["answerable"] for name, runs in llm_runs.items()},
+        }
         row = {
             "case": case,
             "rankings": ranked,
             "answerable": result.answerable,
             "jev_requests": len(result.jev_requests),
         }
+        kind = "answerable" if case["gold"] else "none"
+        for system, did in declined.items():
+            abstain.setdefault((system, kind), []).append(did)
         if case["gold"]:
             for system in systems:
                 s = score_ranking(ranked[system], case["gold"])
                 scores.setdefault((system, case["category"]), []).append(s)
                 row[system] = s.__dict__
-            abstain["answerable"].append(abstained(result.answerable))
-        else:
-            abstain["none"].append(abstained(result.answerable))
         rows.append(row)
     out.write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
@@ -343,15 +365,111 @@ def eval_retrieval(
         hits = sum(s.hit_at_1 for s in scores.get(("DecisionRAG", category), []))
         lo, hi = wilson(hits, n)
         typer.echo(f"  DecisionRAG Hit@1 95% CI [{lo:.2f}, {hi:.2f}]")
-    n_none, n_ans = len(abstain["none"]), len(abstain["answerable"])
-    typer.secho(f"\nno gold (n={n_none})", bold=True)
-    typer.echo(
-        f"  DecisionRAG abstained: {sum(abstain['none'])}/{n_none} "
-        "(the other systems always return a ranking)"
-    )
-    typer.echo(f"  false abstentions on answerable: {sum(abstain['answerable'])}/{n_ans}")
+    typer.secho("\nabstention (the score-based retrievers always return a ranking)", bold=True)
+    for system in ["DecisionRAG", *llm_runs]:
+        none, ans = abstain.get((system, "none"), []), abstain.get((system, "answerable"), [])
+        typer.echo(
+            f"  {system:<14} no-gold declined {sum(none)}/{len(none)}   "
+            f"answerable declined {sum(ans)}/{len(ans)}"
+        )
     jev = sum(r["jev_requests"] for r in rows) / len(rows)
     typer.echo(f"\nJev requests per question: {jev:.1f}; per-case results: {out}")
+
+
+def _llm_runs_path(set_path: Path, system: str) -> Path:
+    return set_path.parent / "llm_runs" / f"{set_path.stem}.{system}.jsonl"
+
+
+def _load_llm_runs(set_path: Path) -> dict[str, dict[str, dict]]:
+    """{system: {question: ranking}} for every LLM baseline already run on this set."""
+    out: dict[str, dict[str, dict]] = {}
+    for system, name in (("rerank", "LLM rerank"), ("long_context", "Long context")):
+        path = _llm_runs_path(set_path, system)
+        if path.exists():
+            out[name] = {r["question"]: r["ranking"] for r in _read_jsonl(path)}
+    return out
+
+
+@app.command("run-llm-baselines")
+def run_llm_baselines(
+    path: Path = typer.Argument(Path("data/eval/heldout_retrieval_set.jsonl")),
+    systems: str = typer.Option(
+        "rerank,long_context", help="Comma-separated: rerank, long_context"
+    ),
+    limit: int = typer.Option(0, help="Only the first N questions (0 = all)"),
+) -> None:
+    """Run the LLM baselines (Claude rerank of vector top-30; whole-corpus long context) live,
+    recording each ranking with its latency and cost."""
+    import statistics
+    import time as _time
+
+    from decision_rag.evals.benchmark import EMBED_PRICE
+    from decision_rag.factory import build_baselines
+    from decision_rag.index.llm import RERANK_CANDIDATES, ClaudeReranker, LongContextRetriever
+    from decision_rag.ingest.parse import load_corpus
+
+    settings = get_settings()
+    cases = _read_jsonl(path)
+    cases = cases[:limit] if limit else cases
+    corpus = load_corpus(settings.corpus_path)
+    record_dir = settings.data_dir / "llm_cache"
+    common = {
+        "api_key": settings.anthropic_api_key,
+        "model": settings.anthropic_model,
+        "record_dir": record_dir,
+    }
+
+    async def _rerank():
+        baselines = await build_baselines(settings)
+        reranker = ClaudeReranker(concurrency=6, **common)
+        try:
+
+            async def one(q: str):
+                before = baselines.embedder.tokens_used
+                started = _time.perf_counter()
+                qv = (await baselines.embedder.embed([q]))[0]
+                hits = baselines.dense.search(qv, RERANK_CANDIDATES)
+                seconds = _time.perf_counter() - started
+                usd = (baselines.embedder.tokens_used - before) / 1e6 * EMBED_PRICE
+                return await reranker.rank(q, [p for p, _ in hits], seconds, usd)
+
+            return await asyncio.gather(*(one(c["question"]) for c in cases))
+        finally:
+            await reranker.aclose()
+            await baselines.embedder.aclose()
+
+    async def _long_context():
+        retriever = LongContextRetriever(corpus, concurrency=4, **common)
+        try:
+            first = await retriever.rank(cases[0]["question"])  # writes the prompt cache
+            rest = await asyncio.gather(*(retriever.rank(c["question"]) for c in cases[1:]))
+            return [first, *rest]
+        finally:
+            await retriever.aclose()
+
+    runners = {"rerank": _rerank, "long_context": _long_context}
+    for system in [s.strip() for s in systems.split(",") if s.strip()]:
+        rankings = asyncio.run(runners[system]())
+        out = _llm_runs_path(path, system)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            "".join(
+                json.dumps(
+                    {"question": c["question"], "ranking": r.model_dump()}, ensure_ascii=False
+                )
+                + "\n"
+                for c, r in zip(cases, rankings, strict=True)
+            ),
+            encoding="utf-8",
+        )
+        secs = sorted(r.seconds for r in rankings)
+        typer.echo(
+            f"{system}: n={len(rankings)} p50 {statistics.median(secs):.2f}s "
+            f"p90 {secs[min(len(secs) - 1, int(len(secs) * 0.9))]:.2f}s "
+            f"${statistics.fmean(r.usd for r in rankings):.4f}/query "
+            f"(total ${sum(r.usd for r in rankings):.2f}) "
+            f"invalid ids {sum(r.invalid_ids for r in rankings)} -> {out}"
+        )
 
 
 @app.command("bench-retrieval")

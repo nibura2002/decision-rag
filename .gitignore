@@ -27,3 +27,4 @@ data/tree_*.json
 data/eval/generation_set.jsonl
 data/eval/last_*.jsonl
 data/embeddings/
+data/llm_cache/
